@@ -110,6 +110,7 @@ ACTION_LABELS = {
     "generate_custom": "Сгенерировать",
     "generate_custom_settings": "Настройки…",
     "awg_constructor": "Конструктор…",
+    "proton_constructor": "Конструктор…",
     "issue_proton": "Выпустить профили",
     "register_masque": "Зарегистрировать",
     "reissue_warp": "Перевыпустить",
@@ -142,7 +143,7 @@ TOR_DISCONNECT_LABEL = "Отключить Tor"
 _MAIN_ROW = ("connect", "test", "test_list", "refresh_profiles", "folder")
 TAB_ACTION_ROWS = {
     GROUP_CLOUDFLARE: (_MAIN_ROW,),
-    GROUP_PROTON: (_MAIN_ROW,),
+    GROUP_PROTON: (_MAIN_ROW, ("proton_constructor",)),
     GROUP_MASQUE: (_MAIN_ROW, ("delete",)),
     GROUP_VLESS: (_MAIN_ROW, ("import_file", "import_clipboard", "rename", "delete")),
     GROUP_CUSTOM: (_MAIN_ROW, ("generate_custom", "generate_custom_settings", "awg_constructor", "import_file", "import_clipboard", "rename", "delete")),
@@ -165,6 +166,7 @@ _ACTION_METHODS = {
     "generate_custom": "_on_generate_custom",
     "generate_custom_settings": "_on_generate_custom_settings",
     "awg_constructor": "_on_awg_constructor",
+    "proton_constructor": "_on_proton_constructor",
     "delete": "_on_delete",
     "rename": "_on_rename",
     "sub_add": "_on_sub_add",
@@ -3251,6 +3253,13 @@ class ProfilesWindow:
         except Exception as exc:
             self._report_error("Не удалось открыть конструктор AWG", exc)
 
+    def _on_proton_constructor(self):
+        """Окно ручной генерации Proton (как proton-generation.github.io)."""
+        try:
+            ProtonConstructorDialog(self)
+        except Exception as exc:
+            self._report_error("Не удалось открыть конструктор Proton", exc)
+
     def _on_delete(self):
         record = self._selected_record()
         if record is None:
@@ -4579,6 +4588,20 @@ class AwgConstructorDialog:
                                activeforeground=t["pill_on_fg"], font=self.view.font_text)
         menu.pack(anchor="w")
 
+        i_fields = tk.Frame(outer, bg=t["bg"])
+        i_fields.pack(fill="x", pady=(6, 0))
+        tk.Label(i_fields, text="Свои I1..I5 (необязательно)", font=self.view.font_text,
+                 bg=t["bg"], fg=t["muted"], anchor="w").pack(anchor="w")
+        i_row = tk.Frame(i_fields, bg=t["bg"])
+        i_row.pack(fill="x", pady=(2, 0))
+        self.i_entries = {}
+        for number in (1, 2, 3, 4, 5):
+            tk.Label(i_row, text=f"I{number}", font=self.view.font_text, bg=t["bg"],
+                     fg=t["text"], width=3, anchor="w").pack(side="left")
+            entry = self._entry(i_row, 16)
+            entry.pack(side="left", padx=(2, 8))
+            self.i_entries[number] = entry
+
         self.status = tk.Label(outer, text="", font=self.view.font_text, bg=t["bg"],
                                fg=self.view._tone_color("muted"), anchor="w")
         self.status.pack(fill="x", pady=(8, 0))
@@ -4657,6 +4680,8 @@ class AwgConstructorDialog:
         data["count"] = self.entries["count"].get().strip()
         data["dns"] = self.entries["dns"].get().strip()
         data["endpoint_host"] = self.entries["endpoint_host"].get().strip()
+        for number in (1, 2, 3, 4, 5):
+            data[f"i{number}"] = self.i_entries[number].get().strip()
         return data
 
     def _on_generate(self):
@@ -4685,6 +4710,245 @@ class AwgConstructorDialog:
             count = int(result.get("count") or 0)
             self.set_status(f"Готово: {count} конфигураций в Custom AWG", "ok")
             self.view._notice(f"Конструктор AWG: создано {count}", "ok")
+            self.view.refresh_now()
+            return
+        self.set_status(result.get("reason") or "Не удалось сгенерировать", "fail")
+
+    def close(self):
+        if not self.alive():
+            return
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            return
+
+
+class ProtonConstructorDialog:
+    """Ручной конструктор Proton — по логике proton-generation.github.io.
+
+    Сервер, режим AWG 1.0/2.0/3.0/3.1/WireSock, порт, MTU, keepalive, пресет
+    джанка, свои I1..I5, поля AWG 3.x и 3.1. Генерацию выполняет
+    `ctx.generate_proton_manual` на ключе текущего аккаунта Proton.
+    """
+
+    MODE_LABELS = [("awg1", "AWG 1.0"), ("awg2", "AWG 2.0"), ("awg3", "AWG 3.0"),
+                   ("awg31", "AWG 3.1"), ("wiresock", "WireSock")]
+    JUNK_LABELS = [("default", "Обычный"), ("small", "Мелкий"), ("custom", "Свой")]
+
+    def __init__(self, view):
+        self.view = view
+        self.top = None
+        self.entries = {}
+        self.pills = {}
+        self.values = {"mode": "awg2", "junk": "default"}
+        self.node_var = None
+        self._nodes = []
+        self._build()
+        try:
+            self.top.deiconify()
+            self.top.lift()
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _build(self):
+        t = self.view.theme
+        top = tk.Toplevel(self.view.win)
+        top.withdraw()
+        self.top = top
+        top.title("Конструктор Proton")
+        top.resizable(False, False)
+        top.configure(bg=t["bg"], bd=1, highlightthickness=1, highlightbackground=t["border"])
+        self.view._call_ctx_quiet("apply_window_icon", top)
+        try:
+            top.transient(self.view.win)
+        except tk.TclError:
+            pass
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _e: self.close())
+
+        outer = tk.Frame(top, bg=t["bg"], padx=12, pady=10)
+        outer.pack(fill="both", expand=True)
+
+        tk.Label(outer, text="Сервер", font=self.view.font_title, bg=t["bg"],
+                 fg=t["text"], anchor="w").pack(anchor="w")
+        self._nodes = []
+        nodes_fn = getattr(self.view.ctx, "get_proton_nodes", None)
+        if callable(nodes_fn):
+            try:
+                self._nodes = nodes_fn() or []
+            except Exception:
+                self._nodes = []
+        self.node_var = tk.StringVar(value=self._node_title(0))
+        menu = tk.OptionMenu(outer, self.node_var,
+                             *[self._node_title(index) for index in range(len(self._nodes))])
+        menu.configure(font=self.view.font_text, bg=t["panel"], fg=t["text"],
+                       activebackground=t["pill_on_bg"], activeforeground=t["pill_on_fg"],
+                       highlightthickness=1, highlightbackground=t["border"],
+                       highlightcolor=t["border"], relief="flat", bd=0, anchor="w")
+        menu["menu"].configure(bg=t["panel"], fg=t["text"],
+                               activebackground=t["pill_on_bg"],
+                               activeforeground=t["pill_on_fg"], font=self.view.font_text)
+        menu.pack(fill="x", pady=(2, 6))
+
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x")
+        for key, label in self.MODE_LABELS:
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose_mode(k), width=86)
+            pill.pack(side="left", padx=(0, 4))
+            self.pills[("mode", key)] = pill
+
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x", pady=(6, 0))
+        for key, label in self.JUNK_LABELS:
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose_junk(k), width=80)
+            pill.pack(side="left", padx=(0, 4))
+            self.pills[("junk", key)] = pill
+
+        grid = tk.Frame(outer, bg=t["bg"])
+        grid.pack(fill="x", pady=(6, 0))
+        grid.grid_columnconfigure(1, weight=1)
+        specs = (("port", "Порт", 6), ("mtu", "MTU", 6), ("keepalive", "Keepalive", 6),
+                 ("jc", "Jc", 5), ("jmin", "Jmin", 5), ("jmax", "Jmax", 5),
+                 ("i1", "I1", 18), ("i2", "I2", 18), ("i3", "I3", 18),
+                 ("i4", "I4", 18), ("i5", "I5", 18),
+                 ("cpa", "ContentPaddingAddition", 12), ("rkat", "RekeyAfterTime", 8),
+                 ("rt", "RekeyTimeout", 8), ("rat", "RejectAfterTime", 8),
+                 ("kt", "KeepaliveTimeout", 8), ("mha", "MaxHandshakeAttempts", 8),
+                 ("ws_id", "Id", 12), ("ws_ip", "Ip", 12), ("ws_ib", "Ib", 12))
+        for row_index, (key, caption, width) in enumerate(specs):
+            column = 0 if row_index % 2 == 0 else 2
+            target_row = row_index // 2
+            tk.Label(grid, text=caption, font=self.view.font_text, bg=t["bg"],
+                     fg=t["text"], anchor="w").grid(row=target_row, column=column,
+                                                   sticky="w", padx=(0, 4), pady=2)
+            entry = self._entry(grid, width)
+            entry.grid(row=target_row, column=column + 1, sticky="we", pady=2,
+                       padx=(0, 10 if column == 0 else 0))
+            self.entries[key] = entry
+        self.entries["port"].insert(0, "51820")
+        self.entries["mtu"].insert(0, "1420")
+        self.entries["keepalive"].insert(0, "25")
+        self.entries["i1"].insert(0, "<b 0xce000000010897a297ecc34cd6dd0000>")
+
+        flags = tk.Frame(outer, bg=t["bg"])
+        flags.pack(fill="x", pady=(8, 0))
+        for key, caption in (("random_trailers", "RandomTrailers"),
+                             ("disable_cookies", "DisableCookies")):
+            pill = self.view._make_pill(flags, caption,
+                                        lambda k=key: self._toggle_flag(k), width=122)
+            pill.pack(side="left", padx=(0, 6))
+            self.pills[("flag", key)] = pill
+
+        self.status = tk.Label(outer, text="", font=self.view.font_text, bg=t["bg"],
+                               fg=self.view._tone_color("muted"), anchor="w")
+        self.status.pack(fill="x", pady=(8, 0))
+        buttons = tk.Frame(outer, bg=t["bg"])
+        buttons.pack(fill="x", pady=(10, 0))
+        self.cancel_pill = self.view._make_pill(buttons, "Отмена", self.close, width=80)
+        self.cancel_pill.pack(side="right")
+        self.go_pill = self.view._make_pill(buttons, "Сгенерировать", self._on_generate, width=124)
+        self.go_pill.set_selected(True)
+        self.go_pill.pack(side="right", padx=(0, 6))
+
+        top.update_idletasks()
+        top.minsize(max(PROFILE_DIALOG_WIDTH, top.winfo_reqwidth()), top.winfo_reqheight())
+        self._place()
+        apply_title_bar_theme(top, self.view.dark)
+        nova_tooltips.attach_tree(top)
+        self._refresh()
+
+    def _node_title(self, index):
+        if not self._nodes:
+            return "нет узлов"
+        node = self._nodes[min(index, len(self._nodes) - 1)]
+        return f"{node.get('name', '?')} · {node.get('city', '')}".strip(" ·")
+
+    def _entry(self, master, width):
+        t = self.view.theme
+        return tk.Entry(master, width=width, font=self.view.font_text, bd=0, relief="flat",
+                        bg=t["panel"], fg=t["text"], insertbackground=t["text"],
+                        highlightthickness=1, highlightbackground=t["border"],
+                        highlightcolor=t.get("pill_on_fg", t["text"]))
+
+    def alive(self):
+        try:
+            return bool(self.top is not None and self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_status(self, text, tone="muted"):
+        if self.alive():
+            self.status.configure(text=text, fg=self.view._tone_color(tone))
+
+    def _place(self):
+        try:
+            owner = self.view.win
+            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - self.top.winfo_reqwidth()) // 2)
+            y = owner.winfo_rooty() + 50
+            self.top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except tk.TclError:
+            pass
+
+    def _refresh(self):
+        for key, _label in self.MODE_LABELS:
+            self.pills[("mode", key)].set_selected(self.values["mode"] == key)
+        for key, _label in self.JUNK_LABELS:
+            self.pills[("junk", key)].set_selected(self.values["junk"] == key)
+        for key in ("random_trailers", "disable_cookies"):
+            self.pills[("flag", key)].set_selected(bool(self.values.get(key)))
+
+    def _choose_mode(self, key):
+        self.values["mode"] = key
+        self._refresh()
+
+    def _choose_junk(self, key):
+        self.values["junk"] = key
+        self._refresh()
+
+    def _toggle_flag(self, key):
+        self.values[key] = not bool(self.values.get(key))
+        self._refresh()
+
+    def _collect(self):
+        titles = [self._node_title(index) for index in range(len(self._nodes))]
+        data = dict(self.values)
+        data["name"] = (self._nodes[titles.index(str(self.node_var.get()))].get("name")
+                        if self._nodes and str(self.node_var.get()) in titles else "")
+        for key, entry in self.entries.items():
+            data[key] = entry.get().strip()
+        return data
+
+    def _on_generate(self):
+        if not self._nodes:
+            self.set_status("Нет узлов Proton — сначала «Выпустить профили»", "warn")
+            return
+        data = self._collect()
+        fn = getattr(self.view.ctx, "generate_proton_manual", None)
+        if not callable(fn):
+            self.set_status("Конструктор недоступен в этой сборке", "fail")
+            return
+        results = self.view._results
+
+        def done(payload):
+            results.put((lambda value, _err: self._on_done(value), payload, None))
+
+        if not self.view._call_ctx("generate_proton_manual", data, done,
+                                   error_prefix="Конструктор Proton не запустился"):
+            return
+        self.set_status("Генерируем…", "muted")
+        self.view._ensure_drain()
+
+    def _on_done(self, payload):
+        result = payload if isinstance(payload, dict) else {}
+        if result.get("ok"):
+            self.set_status(f"Готово: {result.get('name')}", "ok")
+            self.view._notice(f"Proton: создан {result.get('name')}", "ok")
             self.view.refresh_now()
             return
         self.set_status(result.get("reason") or "Не удалось сгенерировать", "fail")

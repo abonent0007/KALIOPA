@@ -622,6 +622,133 @@ def build_proton_conf(private_key, node, port, junk, i1=""):
     return "\n".join(lines) + "\n"
 
 
+def normalize_manual_options(raw) -> dict:
+    """Опции ручного конструктора Proton; мусор откатывается к дефолтам."""
+    data = raw if isinstance(raw, dict) else {}
+    mode = str(data.get("mode") or "awg2").strip().lower()
+    if mode not in ("awg1", "awg2", "awg3", "awg31", "wiresock"):
+        mode = "awg2"
+
+    def clamp(value, default, low, high):
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, number))
+
+    junk_preset = str(data.get("junk") or "default").strip().lower()
+    junk_presets = {
+        "default": {"jc": 3, "jmin": 1, "jmax": 3},
+        "small": {"jc": 30, "jmin": 10, "jmax": 30},
+    }
+    if junk_preset in junk_presets:
+        junk = dict(junk_presets[junk_preset])
+    else:
+        junk = {"jc": clamp(data.get("jc"), 128, 1, 65535),
+                "jmin": clamp(data.get("jmin"), 1279, 1, 65535),
+                "jmax": clamp(data.get("jmax"), 1280, 1, 65535)}
+        if junk["jmax"] < junk["jmin"]:
+            junk["jmax"] = junk["jmin"]
+    i_extra = {f"I{n}": str(data.get(f"i{n}") or "").strip() for n in (2, 3, 4, 5)}
+    return {
+        "name": str(data.get("name") or "").strip(),
+        "mode": mode,
+        "port": clamp(data.get("port"), 51820, 1, 65535),
+        "mtu": clamp(data.get("mtu"), INTERFACE_MTU, 576, 1500),
+        "keepalive": clamp(data.get("keepalive"), PERSISTENT_KEEPALIVE, 0, 3600),
+        "junk": junk,
+        "i1": str(data.get("i1") or "").strip(),
+        "i_extra": i_extra,
+        "cpa": str(data.get("cpa") or "").strip(),
+        "rkat": str(data.get("rkat") or "").strip(),
+        "rt": str(data.get("rt") or "").strip(),
+        "rat": str(data.get("rat") or "").strip(),
+        "kt": str(data.get("kt") or "").strip(),
+        "mha": str(data.get("mha") or "").strip(),
+        "random_trailers": bool(data.get("random_trailers")),
+        "disable_cookies": bool(data.get("disable_cookies")),
+        "ws_id": str(data.get("ws_id") or "").strip()[:80],
+        "ws_ip": str(data.get("ws_ip") or "").strip()[:80],
+        "ws_ib": str(data.get("ws_ib") or "").strip()[:80],
+    }
+
+
+def _manual_i_field(value) -> str:
+    """Оставляем только корректные литералы `<b 0x…>`/цепочки тегов."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not re.match(r"^(?:<[^>]+>\s*)+$", text):
+        return ""
+    return text
+
+
+def build_proton_manual(private_key, node, port, *, mode="awg2", junk=None,
+                        i1="", i_extra=None, cpa="", rkat="", rt="", rat="",
+                        kt="", mha="", random_trailers=False,
+                        disable_cookies=False, mtu=None, allowed_ips=None,
+                        dns=None, keepalive=None, ws_id="", ws_ip="", ws_ib="") -> str:
+    """Один Proton-конфиг вручную — по логике proton-generation.github.io.
+
+    Режимы: `awg1`/`awg2`/`awg3`/`awg31` (WireGuard .conf) и `wiresock`
+    (дополнительные поля Id/Ip/Ib в [Interface]). Неизвестный режим — `awg2`.
+    """
+    name = _CONTROL_CHARS.sub(" ", str(node.get("name") or "PROTON")).strip()
+    city = _CONTROL_CHARS.sub(" ", str(node.get("city") or "")).strip()
+    mode = str(mode or "awg2").strip().lower()
+    if mode not in ("awg1", "awg2", "awg3", "awg31", "wiresock"):
+        mode = "awg2"
+    junk = junk or {}
+    lines = [
+        "[Interface]",
+        f"PrivateKey = {private_key}",
+        f"Address = {INTERFACE_ADDRESS}",
+        f"DNS = {dns or INTERFACE_DNS}",
+        f"MTU = {int(mtu or INTERFACE_MTU)}",
+    ]
+    if mode == "wiresock":
+        extras = {"Id": ws_id, "Ip": ws_ip, "Ib": ws_ib}
+        for key, value in extras.items():
+            text = str(value or "").strip()
+            if text:
+                lines.append(f"{key} = {text}")
+    else:
+        lines += ["S1 = 0", "S2 = 0", "S3 = 0", "S4 = 0"]
+        if mode == "awg1":
+            lines += [f"Jc = {int(junk.get('jc') or 3)}",
+                      f"Jmin = {int(junk.get('jmin') or 1)}",
+                      f"Jmax = {int(junk.get('jmax') or 3)}"]
+        lines += ["H1 = 1", "H2 = 2", "H3 = 3", "H4 = 4"]
+        if mode in ("awg2", "awg3", "awg31"):
+            fields = {"I1": i1, **{f"I{n}": (i_extra or {}).get(f"I{n}") for n in (2, 3, 4, 5)}}
+            for key in ("I1", "I2", "I3", "I4", "I5"):
+                value = _manual_i_field(fields.get(key))
+                if value:
+                    lines.append(f"{key} = {value}")
+        if mode in ("awg3", "awg31"):
+            for key, value in (("ContentPaddingAddition", cpa), ("RekeyAfterTime", rkat),
+                               ("RekeyTimeout", rt), ("RejectAfterTime", rat),
+                               ("KeepaliveTimeout", kt), ("MaxHandshakeAttempts", mha)):
+                text = str(value or "").strip()
+                if text:
+                    lines.append(f"{key} = {text}")
+        if mode == "awg31":
+            if random_trailers:
+                lines.append("RandomTrailers = on")
+            if disable_cookies:
+                lines.append("DisableCookies = on")
+    lines.extend([
+        "",
+        "[Peer]",
+        f"# {name} ({city})" if city else f"# {name}",
+        f"PublicKey = {node['peer_public_key']}",
+        f"AllowedIPs = {allowed_ips or ALLOWED_IPS}",
+        f"Endpoint = {_endpoint(node['entry_ip'], port)}",
+        f"PersistentKeepalive = {int(keepalive or PERSISTENT_KEEPALIVE)}",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 # =============================================================================================
 # Proxy hygiene
 # =============================================================================================

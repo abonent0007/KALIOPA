@@ -274,6 +274,14 @@ def build_many(identity: dict, endpoints, options, rng=None) -> list[str]:
     opts = normalize_options(options)
     rng = rng or random.Random()
     i1, extra = generate_cps(opts["cps_protocol"], rng)
+    # Ручные I-поля имеют приоритет над генерацией (как в конструкторе на сайте).
+    manual_i1 = str(options.get("i1") or "").strip()
+    if manual_i1:
+        i1 = manual_i1
+    for number in (2, 3, 4, 5):
+        value = str(options.get(f"i{number}") or "").strip()
+        if value:
+            extra[f"I{number}"] = value
     if opts["extra_cps"]:
         extra.update(generate_i2_i5(rng))
     timings = {key: random_timing(rng, key) for key in TIMING_DEFAULTS}

@@ -33970,6 +33970,75 @@ function FindProxyForURLEx(url, host) {{
 
                 threading.Thread(target=_worker, daemon=True, name="NovaAwg3").start()
 
+            def get_proton_nodes(self):
+                import nova_proton
+                base = get_base_dir()
+                path = os.path.join(base, "profiles", nova_profiles.GROUP_PROTON,
+                                    "proton_nodes.json")
+                out = []
+                try:
+                    nodes = nova_proton.load_bundled_nodes(path)
+                except Exception:
+                    nodes = []
+                for node in nodes[:200]:
+                    out.append({"name": str(node.get("name") or ""),
+                                "country": str(node.get("country") or ""),
+                                "city": str(node.get("city") or ""),
+                                "entry_ip": str(node.get("entry_ip") or ""),
+                                "peer_public_key": str(node.get("peer_public_key") or "")})
+                return out
+
+            def generate_proton_manual(self, options, done_cb=None):
+                """Один Proton-конфиг вручную (как proton-generation.github.io)."""
+
+                def _worker():
+                    logger = globals().get("log_print", print)
+                    result = {"ok": False, "reason": "", "path": "", "name": ""}
+                    try:
+                        import nova_proton
+                        base = get_base_dir()
+                        group_dir = nova_proton.profile_group_dir(base)
+                        opts = nova_proton.normalize_manual_options(options)
+                        account = nova_proton.read_account(group_dir)
+                        seed = nova_proton._account_seed(account) if account else None
+                        if not seed:
+                            raise RuntimeError("нет аккаунта Proton — сначала «Выпустить профили»")
+                        keys = nova_proton.derive_keys(seed)
+                        path = os.path.join(base, "profiles", nova_profiles.GROUP_PROTON,
+                                            "proton_nodes.json")
+                        nodes = nova_proton.load_bundled_nodes(path)
+                        wanted = opts["name"]
+                        node = next((item for item in nodes
+                                     if str(item.get("name") or "") == wanted), None)
+                        if node is None:
+                            node = nova_proton.order_nodes(nodes)[0] if nodes else None
+                        if node is None:
+                            raise RuntimeError("нет узлов Proton")
+                        text = nova_proton.build_proton_manual(
+                            keys["wg_private"], node, opts["port"],
+                            mode=opts["mode"], junk=opts["junk"], i1=opts["i1"],
+                            i_extra=opts["i_extra"], cpa=opts["cpa"], rkat=opts["rkat"],
+                            rt=opts["rt"], rat=opts["rat"], kt=opts["kt"], mha=opts["mha"],
+                            random_trailers=opts["random_trailers"],
+                            disable_cookies=opts["disable_cookies"], mtu=opts["mtu"],
+                            keepalive=opts["keepalive"], ws_id=opts["ws_id"],
+                            ws_ip=opts["ws_ip"], ws_ib=opts["ws_ib"])
+                        name = nova_proton.conf_filename(
+                            f"{node.get('name')}_{opts['mode']}")
+                        target = os.path.join(group_dir, name)
+                        tmp = target + ".tmp"
+                        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                            handle.write(text)
+                        os.replace(tmp, target)
+                        result.update({"ok": True, "path": target, "name": name})
+                    except Exception as exc:
+                        result["reason"] = f"{type(exc).__name__}: {exc}"
+                    if callable(done_cb):
+                        done_cb(result)
+
+                threading.Thread(target=_worker, daemon=True,
+                                 name="NovaProtonManual").start()
+
             def test_dns(self, targets, done_cb=None):
                 """Проверить резолверы реальным A-запросом; ответ приходит в done_cb."""
 

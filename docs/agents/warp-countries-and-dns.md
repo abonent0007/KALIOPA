@@ -88,3 +88,15 @@ static/sip/stun/dns/dtls/quic, цепочки I2..I5 (`<r>/<t>/<b>`) и пул
 
 Сети эндпоинта WARP (`nova_awg3.WARP_ENDPOINT_PREFIXES_V4/V6`) — из того же
 источника: их нельзя отдавать в AllowedIPs сплит-пресетов.
+
+## Ручной конструктор Proton (1.44.2.51)
+
+Окно «Профили → AWG Proton → **Конструктор…**» повторяет proton-generation:
+выбор сервера (встроенный список), режим **AWG 1.0 / 2.0 / 3.0 / 3.1 / WireSock**,
+порт, MTU, keepalive, пресет джанка (обычный/мелкий/свой), свои I1..I5,
+поля AWG 3.x (ContentPaddingAddition, Rekey/Reject/Keepalive/Handshake) и флаги
+3.1 (RandomTrailers, DisableCookies). Ключ — от текущего аккаунта Proton
+(`proton_account.json`), файл пишется в `profiles/AWG Proton`.
+
+В конструктор AWG добавлены поля «Свои I1..I5»: заполненные значения имеют
+приоритет над генерацией.
