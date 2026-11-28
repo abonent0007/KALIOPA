@@ -111,6 +111,8 @@ ACTION_LABELS = {
     "generate_custom_settings": "Настройки…",
     "awg_constructor": "Конструктор…",
     "proton_constructor": "Конструктор…",
+    "vless_constructor": "Конструктор…",
+    "masque_constructor": "Конструктор…",
     "issue_proton": "Выпустить профили",
     "register_masque": "Зарегистрировать",
     "reissue_warp": "Перевыпустить",
@@ -144,8 +146,8 @@ _MAIN_ROW = ("connect", "test", "test_list", "refresh_profiles", "folder")
 TAB_ACTION_ROWS = {
     GROUP_CLOUDFLARE: (_MAIN_ROW,),
     GROUP_PROTON: (_MAIN_ROW, ("proton_constructor",)),
-    GROUP_MASQUE: (_MAIN_ROW, ("delete",)),
-    GROUP_VLESS: (_MAIN_ROW, ("import_file", "import_clipboard", "rename", "delete")),
+    GROUP_MASQUE: (_MAIN_ROW, ("masque_constructor", "delete")),
+    GROUP_VLESS: (_MAIN_ROW, ("vless_constructor", "import_file", "import_clipboard", "rename", "delete")),
     GROUP_CUSTOM: (_MAIN_ROW, ("generate_custom", "generate_custom_settings", "awg_constructor", "import_file", "import_clipboard", "rename", "delete")),
     TAB_SUBS: (("sub_add", "sub_interval", "sub_toggle", "sub_refresh", "sub_delete"),),
     TAB_TOR: (("tor_toggle", "tor_new_identity", "tor_refresh_bridges"),),
@@ -167,6 +169,8 @@ _ACTION_METHODS = {
     "generate_custom_settings": "_on_generate_custom_settings",
     "awg_constructor": "_on_awg_constructor",
     "proton_constructor": "_on_proton_constructor",
+    "vless_constructor": "_on_vless_constructor",
+    "masque_constructor": "_on_masque_constructor",
     "delete": "_on_delete",
     "rename": "_on_rename",
     "sub_add": "_on_sub_add",
@@ -3260,6 +3264,18 @@ class ProfilesWindow:
         except Exception as exc:
             self._report_error("Не удалось открыть конструктор Proton", exc)
 
+    def _on_vless_constructor(self):
+        try:
+            VlessConstructorDialog(self)
+        except Exception as exc:
+            self._report_error("Не удалось открыть конструктор Xray", exc)
+
+    def _on_masque_constructor(self):
+        try:
+            MasqueConstructorDialog(self)
+        except Exception as exc:
+            self._report_error("Не удалось открыть конструктор MASQUE", exc)
+
     def _on_delete(self):
         record = self._selected_record()
         if record is None:
@@ -4952,6 +4968,352 @@ class ProtonConstructorDialog:
             self.view.refresh_now()
             return
         self.set_status(result.get("reason") or "Не удалось сгенерировать", "fail")
+
+    def close(self):
+        if not self.alive():
+            return
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            return
+
+
+class VlessConstructorDialog:
+    """Ручной конструктор Xray: VLESS / VMess / Trojan / Shadowsocks."""
+
+    PROTOCOLS = (("vless", "VLESS"), ("vmess", "VMess"),
+                 ("trojan", "Trojan"), ("ss", "Shadowsocks"))
+    NETWORKS = ("tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp")
+    SECURITY = ("none", "tls", "reality")
+
+    def __init__(self, view):
+        self.view = view
+        self.top = None
+        self.entries = {}
+        self.values = {"protocol": "vless", "network": "tcp", "security": "none"}
+        self._build()
+        try:
+            self.top.deiconify()
+            self.top.lift()
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _build(self):
+        t = self.view.theme
+        top = tk.Toplevel(self.view.win)
+        top.withdraw()
+        self.top = top
+        top.title("Конструктор Xray")
+        top.resizable(False, False)
+        top.configure(bg=t["bg"], bd=1, highlightthickness=1, highlightbackground=t["border"])
+        self.view._call_ctx_quiet("apply_window_icon", top)
+        try:
+            top.transient(self.view.win)
+        except tk.TclError:
+            pass
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _e: self.close())
+
+        outer = tk.Frame(top, bg=t["bg"], padx=12, pady=10)
+        outer.pack(fill="both", expand=True)
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x")
+        self.protocol_pills = {}
+        for key, label in self.PROTOCOLS:
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose_protocol(k),
+                                        width=92)
+            pill.pack(side="left", padx=(0, 4))
+            self.protocol_pills[key] = pill
+
+        grid = tk.Frame(outer, bg=t["bg"])
+        grid.pack(fill="x", pady=(8, 0))
+        grid.grid_columnconfigure(1, weight=1)
+        grid.grid_columnconfigure(3, weight=1)
+        specs = (("remark", "Имя", 24), ("host", "Адрес", 22), ("port", "Порт", 6),
+                 ("uuid", "UUID / id", 24), ("password", "Пароль", 22),
+                 ("encryption", "Шифрование", 10), ("alter_id", "alterId", 6),
+                 ("flow", "Flow", 10), ("sni", "SNI", 20), ("fp", "Fingerprint", 10),
+                 ("alpn", "ALPN", 12), ("path", "Path", 16), ("host_header", "Host", 16),
+                 ("header_type", "headerType", 10), ("service_name", "serviceName", 14),
+                 ("mode", "mode", 10), ("authority", "authority", 12),
+                 ("pbk", "PublicKey", 18), ("sid", "ShortId", 10), ("spx", "SpiderX", 8),
+                 ("method", "SS method", 12))
+        for index, (key, caption, width) in enumerate(specs):
+            column = 0 if index % 2 == 0 else 2
+            target = index // 2
+            tk.Label(grid, text=caption, font=self.view.font_text, bg=t["bg"],
+                     fg=t["text"], anchor="w").grid(row=target, column=column,
+                                                  sticky="w", padx=(0, 4), pady=2)
+            entry = tk.Entry(grid, width=width, font=self.view.font_text, bd=0,
+                             relief="flat", bg=t["panel"], fg=t["text"],
+                             insertbackground=t["text"], highlightthickness=1,
+                             highlightbackground=t["border"],
+                             highlightcolor=t.get("pill_on_fg", t["text"]))
+            entry.grid(row=target, column=column + 1, sticky="we", pady=2,
+                       padx=(0, 10 if column == 0 else 0))
+            self.entries[key] = entry
+        self.entries["port"].insert(0, "443")
+        self.entries["fp"].insert(0, "chrome")
+        self.entries["method"].insert(0, "aes-128-gcm")
+
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x", pady=(6, 0))
+        self.network_var = tk.StringVar(value="tcp")
+        tk.Label(row, text="Сеть", font=self.view.font_text, bg=t["bg"], fg=t["text"],
+                 anchor="w").pack(side="left", padx=(0, 6))
+        for key, label in (("tcp", "TCP"), ("ws", "WS"), ("grpc", "gRPC"),
+                           ("h2", "H2"), ("httpupgrade", "httpupgrade"),
+                           ("xhttp", "XHTTP")):
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose_network(k),
+                                        width=76)
+            pill.pack(side="left", padx=(0, 4))
+            self.protocol_pills[("network", key)] = pill
+        self.security_var = tk.StringVar(value="none")
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x", pady=(6, 0))
+        tk.Label(row, text=" security", font=self.view.font_text, bg=t["bg"],
+                 fg=t["text"], anchor="w").pack(side="left", padx=(0, 6))
+        for key, label in (("none", "none"), ("tls", "TLS"), ("reality", "REALITY")):
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose_security(k),
+                                        width=76)
+            pill.pack(side="left", padx=(0, 4))
+            self.protocol_pills[("security", key)] = pill
+
+        self.status = tk.Label(outer, text="", font=self.view.font_text, bg=t["bg"],
+                               fg=self.view._tone_color("muted"), anchor="w")
+        self.status.pack(fill="x", pady=(8, 0))
+        buttons = tk.Frame(outer, bg=t["bg"])
+        buttons.pack(fill="x", pady=(10, 0))
+        self.cancel_pill = self.view._make_pill(buttons, "Отмена", self.close, width=80)
+        self.cancel_pill.pack(side="right")
+        self.random_pill = self.view._make_pill(buttons, "Случайный UUID",
+                                                self._random_uuid, width=120)
+        self.random_pill.pack(side="right", padx=(0, 6))
+        self.go_pill = self.view._make_pill(buttons, "Сгенерировать",
+                                           self._on_generate, width=120)
+        self.go_pill.set_selected(True)
+        self.go_pill.pack(side="right", padx=(0, 6))
+
+        top.update_idletasks()
+        top.minsize(max(PROFILE_DIALOG_WIDTH, top.winfo_reqwidth()), top.winfo_reqheight())
+        self._place()
+        apply_title_bar_theme(top, self.view.dark)
+        nova_tooltips.attach_tree(top)
+        self._refresh()
+
+    def alive(self):
+        try:
+            return bool(self.top is not None and self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_status(self, text, tone="muted"):
+        if self.alive():
+            self.status.configure(text=text, fg=self.view._tone_color(tone))
+
+    def _place(self):
+        try:
+            owner = self.view.win
+            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - self.top.winfo_reqwidth()) // 2)
+            y = owner.winfo_rooty() + 50
+            self.top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except tk.TclError:
+            pass
+
+    def _refresh(self):
+        for key, _label in self.PROTOCOLS:
+            self.protocol_pills[key].set_selected(self.values["protocol"] == key)
+        for key in ("tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"):
+            self.protocol_pills[("network", key)].set_selected(self.values["network"] == key)
+        for key in ("none", "tls", "reality"):
+            self.protocol_pills[("security", key)].set_selected(self.values["security"] == key)
+
+    def _choose_protocol(self, key):
+        self.values["protocol"] = key
+        self._refresh()
+
+    def _choose_network(self, key):
+        self.values["network"] = key
+        self._refresh()
+
+    def _choose_security(self, key):
+        self.values["security"] = key
+        self._refresh()
+
+    def _random_uuid(self):
+        import random as _random
+        import nova_vless_constructor as constructor
+        self.entries["uuid"].delete(0, "end")
+        self.entries["uuid"].insert(0, constructor.random_uuid(_random.Random()))
+
+    def _collect(self):
+        data = dict(self.values)
+        for key, entry in self.entries.items():
+            data[key] = entry.get().strip()
+        return data
+
+    def _on_generate(self):
+        data = self._collect()
+        fn = getattr(self.view.ctx, "generate_vless_manual", None)
+        if not callable(fn):
+            self.set_status("Конструктор недоступен в этой сборке", "fail")
+            return
+        results = self.view._results
+
+        def done(payload):
+            results.put((lambda value, _err: self._on_done(value), payload, None))
+
+        if not self.view._call_ctx("generate_vless_manual", data, done,
+                                   error_prefix="Конструктор Xray не запустился"):
+            return
+        self.set_status("Собираем ссылку…", "muted")
+        self.view._ensure_drain()
+
+    def _on_done(self, payload):
+        result = payload if isinstance(payload, dict) else {}
+        if result.get("ok"):
+            self.set_status(f"Готово: {result.get('name')} — профиль в Xray", "ok")
+            self.view._notice(f"Xray: создан {result.get('name')}", "ok")
+            self.view.refresh_now()
+            return
+        self.set_status(result.get("reason") or "Не удалось собрать профиль", "fail")
+
+    def close(self):
+        if not self.alive():
+            return
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            return
+
+
+class MasqueConstructorDialog:
+    """Ручная регистрация MASQUE-профиля (nova-go masque register)."""
+
+    def __init__(self, view):
+        self.view = view
+        self.top = None
+        self.entries = {}
+        self._build()
+        try:
+            self.top.deiconify()
+            self.top.lift()
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _build(self):
+        t = self.view.theme
+        top = tk.Toplevel(self.view.win)
+        top.withdraw()
+        self.top = top
+        top.title("Конструктор MASQUE")
+        top.resizable(False, False)
+        top.configure(bg=t["bg"], bd=1, highlightthickness=1, highlightbackground=t["border"])
+        self.view._call_ctx_quiet("apply_window_icon", top)
+        try:
+            top.transient(self.view.win)
+        except tk.TclError:
+            pass
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _e: self.close())
+
+        outer = tk.Frame(top, bg=t["bg"], padx=12, pady=10)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="MASQUE-профиль Cloudflare", font=self.view.font_title,
+                 bg=t["bg"], fg=t["text"], anchor="w").pack(anchor="w")
+        tk.Label(outer, text="Регистрирует устройство в Cloudflare через nova-go и "
+                             "сохраняет JSON в группу «MASQUE».",
+                 font=self.view.font_text, bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=520).pack(fill="x", pady=(4, 8))
+        grid = tk.Frame(outer, bg=t["bg"])
+        grid.pack(fill="x")
+        grid.grid_columnconfigure(1, weight=1)
+        for row_index, (key, caption, value) in enumerate(
+                (("name", "Имя профиля", "Cloudflare MASQUE"),
+                 ("device", "Имя устройства", "KALIOPA PC"))):
+            tk.Label(grid, text=caption, font=self.view.font_text, bg=t["bg"],
+                     fg=t["text"], anchor="w").grid(row=row_index, column=0,
+                                                   sticky="w", padx=(0, 6), pady=3)
+            entry = tk.Entry(grid, width=30, font=self.view.font_text, bd=0,
+                             relief="flat", bg=t["panel"], fg=t["text"],
+                             insertbackground=t["text"], highlightthickness=1,
+                             highlightbackground=t["border"],
+                             highlightcolor=t.get("pill_on_fg", t["text"]))
+            entry.grid(row=row_index, column=1, sticky="we", pady=3)
+            entry.insert(0, value)
+            self.entries[key] = entry
+
+        self.status = tk.Label(outer, text="", font=self.view.font_text, bg=t["bg"],
+                               fg=self.view._tone_color("muted"), anchor="w")
+        self.status.pack(fill="x", pady=(8, 0))
+        buttons = tk.Frame(outer, bg=t["bg"])
+        buttons.pack(fill="x", pady=(10, 0))
+        self.cancel_pill = self.view._make_pill(buttons, "Отмена", self.close, width=80)
+        self.cancel_pill.pack(side="right")
+        self.go_pill = self.view._make_pill(buttons, "Зарегистрировать",
+                                           self._on_generate, width=140)
+        self.go_pill.set_selected(True)
+        self.go_pill.pack(side="right", padx=(0, 6))
+
+        top.update_idletasks()
+        top.minsize(max(PROFILE_DIALOG_WIDTH, top.winfo_reqwidth()), top.winfo_reqheight())
+        try:
+            owner = self.view.win
+            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - top.winfo_reqwidth()) // 2)
+            y = owner.winfo_rooty() + 60
+            top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except tk.TclError:
+            pass
+        apply_title_bar_theme(top, self.view.dark)
+        nova_tooltips.attach_tree(top)
+
+    def alive(self):
+        try:
+            return bool(self.top is not None and self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_status(self, text, tone="muted"):
+        if self.alive():
+            self.status.configure(text=text, fg=self.view._tone_color(tone))
+
+    def _on_generate(self):
+        data = {key: entry.get().strip() for key, entry in self.entries.items()}
+        fn = getattr(self.view.ctx, "generate_masque", None)
+        if not callable(fn):
+            self.set_status("Конструктор недоступен в этой сборке", "fail")
+            return
+        results = self.view._results
+
+        def done(payload):
+            results.put((lambda value, _err: self._on_done(value), payload, None))
+
+        if not self.view._call_ctx("generate_masque", data, done,
+                                   error_prefix="MASQUE не зарегистрирован"):
+            return
+        self.set_status("Регистрируем…", "muted")
+        self.view._ensure_drain()
+
+    def _on_done(self, payload):
+        result = payload if isinstance(payload, dict) else {}
+        if result.get("ok"):
+            self.set_status(f"Готово: {result.get('name')}", "ok")
+            self.view._notice(f"MASQUE: создан {result.get('name')}", "ok")
+            self.view.refresh_now()
+            return
+        self.set_status(result.get("reason") or "Не удалось", "fail")
 
     def close(self):
         if not self.alive():

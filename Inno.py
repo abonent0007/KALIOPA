@@ -1571,6 +1571,7 @@ def build_pyinstaller_dist(base_dir: Path, release_dir: Path) -> Path:
         "--hidden-import=nova_dns_catalog",
         "--hidden-import=nova_awg3",
         "--hidden-import=nova_update_check",
+        "--hidden-import=nova_vless_constructor",
         "--hidden-import=nova_ping",
         "--hidden-import=nova_route_spec",
         "--hidden-import=nova_captcha_window",

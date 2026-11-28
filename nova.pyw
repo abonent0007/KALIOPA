@@ -34039,6 +34039,95 @@ function FindProxyForURLEx(url, host) {{
                 threading.Thread(target=_worker, daemon=True,
                                  name="NovaProtonManual").start()
 
+            def generate_vless_manual(self, options, done_cb=None):
+                """Ручной Xray-профиль: ссылка + импорт в группу «VLESS»."""
+
+                def _worker():
+                    result = {"ok": False, "reason": "", "path": "", "name": ""}
+                    try:
+                        import nova_vless_constructor as constructor
+                        import nova_profiles
+
+                        fields = constructor.normalize(options)
+                        uri, error = constructor.build_uri(fields)
+                        if error:
+                            raise RuntimeError(error)
+                        base = get_base_dir()
+                        folder = nova_profiles.group_dir(base, nova_profiles.GROUP_VLESS)
+                        os.makedirs(folder, exist_ok=True)
+                        stem = re.sub(r"[^A-Za-z0-9._ -]+", "_",
+                                      str(fields["remark"] or "xray")).strip()[:48] or "xray"
+                        target = os.path.join(folder, stem + ".json")
+                        payload = {"uri": uri, "remark": fields["remark"],
+                                   "origin": "manual"}
+                        tmp = target + ".tmp"
+                        with open(tmp, "w", encoding="utf-8") as handle:
+                            json.dump(payload, handle, ensure_ascii=False, indent=2)
+                        os.replace(tmp, target)
+                        result.update({"ok": True, "path": target, "name": stem + ".json",
+                                       "uri": uri})
+                    except Exception as exc:
+                        result["reason"] = f"{type(exc).__name__}: {exc}"
+                    if callable(done_cb):
+                        done_cb(result)
+
+                threading.Thread(target=_worker, daemon=True,
+                                 name="NovaVlessManual").start()
+
+            def generate_masque(self, options, done_cb=None):
+                """Регистрация MASQUE-профиля вручную (nova-go masque register)."""
+
+                def _worker():
+                    logger = globals().get("log_print", print)
+                    result = {"ok": False, "reason": "", "path": "", "name": ""}
+                    try:
+                        import nova_profiles
+
+                        base = get_base_dir()
+                        folder = nova_profiles.group_dir(base, nova_profiles.GROUP_MASQUE)
+                        os.makedirs(folder, exist_ok=True)
+                        number = 1
+                        while os.path.exists(os.path.join(
+                                folder, f"Cloudflare MASQUE {number}.json")):
+                            number += 1
+                        name = str((options or {}).get("name") or
+                                   f"Cloudflare MASQUE {number}").strip()[:80]
+                        if not name:
+                            name = f"Cloudflare MASQUE {number}"
+                        out_path = os.path.join(folder, f"{name}.json")
+                        go = os.path.join(get_bin_dir(), "nova-go.exe")
+                        if not os.path.exists(go):
+                            raise RuntimeError("nova-go.exe не найден")
+                        cmd = [go, "masque", "register", "--out", out_path,
+                               "--accept-tos", "--name",
+                               str((options or {}).get("device") or "KALIOPA PC"),
+                               "--api-mode", "auto"]
+                        first_proxy = ""
+                        if is_local_port_open_quick(1371):
+                            first_proxy = "http://127.0.0.1:1371"
+                            cmd.extend(["--api-proxy", first_proxy])
+                        completed = subprocess.run(
+                            cmd, cwd=base, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
+                            timeout=120, env=_nova_go_api_env(first_proxy))
+                        if completed.returncode != 0 or not os.path.exists(out_path):
+                            events = _parse_nova_go_events(completed.stdout)
+                            exit_event = next((e for e in reversed(events)
+                                               if e.get("ev") == "exit"), {}) or {}
+                            detail = str(exit_event.get("class") or "").strip()
+                            raise RuntimeError(detail or f"код {completed.returncode}")
+                        result.update({"ok": True, "path": out_path,
+                                       "name": f"{name}.json"})
+                        logger(f"[Profiles] MASQUE: создан «{name}».")
+                    except Exception as exc:
+                        result["reason"] = f"{type(exc).__name__}: {exc}"
+                    if callable(done_cb):
+                        done_cb(result)
+
+                threading.Thread(target=_worker, daemon=True,
+                                 name="NovaMasqueManual").start()
+
             def test_dns(self, targets, done_cb=None):
                 """Проверить резолверы реальным A-запросом; ответ приходит в done_cb."""
 
