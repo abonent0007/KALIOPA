@@ -33887,7 +33887,7 @@ function FindProxyForURLEx(url, host) {{
                     except Exception as exc:
                         rows, error = [], f"{type(exc).__name__}: {exc}"
                     if callable(done_cb):
-                        done_cb(rows, error)
+                        done_cb({"rows": rows, "error": error})
 
                 threading.Thread(target=_worker, daemon=True,
                                  name="NovaCountries").start()

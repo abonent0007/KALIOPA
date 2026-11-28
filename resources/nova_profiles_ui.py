@@ -4048,7 +4048,9 @@ class CustomWarpSettings:
         results = view._results
 
         def done_cb(payload):
-            rows, error = payload if (isinstance(payload, tuple) and len(payload) == 2) else ([], "")
+            payload = payload if isinstance(payload, dict) else {}
+            rows = payload.get("rows") or []
+            error = str(payload.get("error") or "")
             results.put((lambda value, _err: self._on_discover_done(value), (rows, error), None))
 
         try:
