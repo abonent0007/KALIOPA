@@ -18549,6 +18549,11 @@ function FindProxyForURLEx(url, host) {{
         except:
             os._exit(0)
 
+    def on_tray_check_update(icon, item):
+        def _worker():
+            github_update_check_worker(globals().get("log_print", print), force=True)
+        threading.Thread(target=_worker, daemon=True, name="NovaUpdateCheck").start()
+
     def init_tray_icon():
         global TRAY_ICON
         try:
@@ -18560,7 +18565,9 @@ function FindProxyForURLEx(url, host) {{
             if image is None:
                 image = Image.new('RGB', (64, 64), color = (73, 109, 137))
 
-            menu = (pystray.MenuItem('Открыть', on_tray_open, default=True), pystray.MenuItem('Выход', on_tray_quit))
+            menu = (pystray.MenuItem('Открыть', on_tray_open, default=True),
+                    pystray.MenuItem('Проверить обновление', on_tray_check_update),
+                    pystray.MenuItem('Выход', on_tray_quit))
             TRAY_ICON = pystray.Icon("name", image, "KALIOPA", menu)
             TRAY_ICON.run()
         except Exception as e:
@@ -28035,6 +28042,79 @@ function FindProxyForURLEx(url, host) {{
 
             except: pass
 
+    def github_update_check_worker(log_func, force=False):
+        """Проверка новой версии KALIOPA в GitHub (приватный репозиторий).
+
+        Кэш `temp/github-update-check.json`: не чаще раза в сутки, версия
+        анонсируется один раз. `force` — ручной запуск из меню трея.
+        """
+        try:
+            import json as _json
+            import nova_update_check as uc
+        except Exception as exc:
+            log_func(f"[Update] модуль проверки не найден: {exc}")
+            return
+
+        path = os.path.join(get_base_dir(), "temp", "github-update-check.json")
+        state = {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                state = _json.load(handle) or {}
+        except (OSError, ValueError):
+            state = {}
+
+        now = time.time()
+        latest = state.get("latest") or {}
+        if not force and latest.get("version") and now - float(state.get("checked_at") or 0) < 86400:
+            result = dict(latest)
+        else:
+            result = uc.fetch_latest(proxy="http://127.0.0.1:1371", log=log_func)
+            if result.get("error"):
+                if force:
+                    native_message_box(f"Не удалось проверить обновление:\n{result['error']}",
+                                       "KALIOPA — обновление", 0x30)
+                return
+            state = {"checked_at": now, "latest": result}
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    _json.dump(state, handle, ensure_ascii=False, indent=2)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
+        version = str(result.get("version") or "")
+        if not version or not uc.is_newer(version, CURRENT_VERSION):
+            if force:
+                native_message_box(f"Установлена последняя версия KALIOPA {CURRENT_VERSION}.",
+                                   "KALIOPA — обновление", 0x40)
+            return
+        if str(state.get("announced")) == version:
+            return
+        state["announced"] = version
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                _json.dump(state, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+        url = str(result.get("url") or f"https://github.com/{uc.REPO}/releases/latest")
+        try:
+            answer = native_message_box(
+                f"Доступна новая версия KALIOPA {version} (сейчас {CURRENT_VERSION}).\n\n"
+                "Открыть страницу релиза, чтобы скачать установщик?",
+                "KALIOPA — обновление", 0x40 | 0x4)
+        except Exception:
+            answer = 0
+        if answer == 6:  # IDYES
+            try:
+                os.startfile(url)
+            except Exception:
+                pass
+
     def check_and_update_worker(log_func):
         """Фоновая проверка обновлений."""
         if not UPDATE_URL:
@@ -30788,6 +30868,15 @@ function FindProxyForURLEx(url, host) {{
                          log_func(f"[Migration] Успешно обновлен формат у {migrated_count} файлов стратегий.")
 
                 migrate_service_strategies_format(log_print)
+
+                # Раз в сутки проверяем новую версию KALIOPA на GitHub; ручная
+                # проверка — в контекстном меню трея («Проверить обновление»).
+                try:
+                    threading.Timer(25.0, github_update_check_worker,
+                                    args=(log_print,), kwargs={"force": False},
+                                    daemon=True).start()
+                except Exception:
+                    pass
             except Exception as e:
                 try: print(f"[BG Tasks] Error: {e}")
                 except: pass
