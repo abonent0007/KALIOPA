@@ -100,3 +100,14 @@ static/sip/stun/dns/dtls/quic, цепочки I2..I5 (`<r>/<t>/<b>`) и пул
 
 В конструктор AWG добавлены поля «Свои I1..I5»: заполненные значения имеют
 приоритет над генерацией.
+
+## Конструкторы Xray и MASQUE (1.44.2.52)
+
+- **Xray** → «Профили → Xray → **Конструктор…**»: протокол VLESS / VMess /
+  Trojan / Shadowsocks, адрес, порт, UUID/пароль, flow, сеть (TCP/WS/gRPC/H2/
+  httpupgrade/XHTTP), security (none/TLS/REALITY), SNI, fingerprint, ALPN,
+  path, host, pbk/sid/spx, SS-метод, имя; кнопка «Случайный UUID». На выходе —
+  ссылка `vless://…`/`vmess://…`/`trojan://…`/`ss://…`, профиль импортируется
+  в группу «Xray».
+- **MASQUE** → «Профили → MASQUE → **Конструктор…**»: имя профиля и устройства,
+  регистрация через `nova-go masque register` в группу «MASQUE».
