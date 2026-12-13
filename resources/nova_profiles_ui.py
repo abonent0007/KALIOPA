@@ -110,6 +110,7 @@ ACTION_LABELS = {
     "generate_custom": "Сгенерировать",
     "generate_custom_settings": "Настройки…",
     "awg_constructor": "Конструктор…",
+    "generate_warp_settings": "Настройки…",
     "proton_constructor": "Конструктор…",
     "vless_constructor": "Конструктор…",
     "masque_constructor": "Конструктор…",
@@ -144,7 +145,7 @@ TOR_DISCONNECT_LABEL = "Отключить Tor"
 # which lists the same groups and nodes.
 _MAIN_ROW = ("connect", "test", "test_list", "refresh_profiles", "folder")
 TAB_ACTION_ROWS = {
-    GROUP_CLOUDFLARE: (_MAIN_ROW,),
+    GROUP_CLOUDFLARE: (_MAIN_ROW, ("generate_warp_settings",)),
     GROUP_PROTON: (_MAIN_ROW, ("proton_constructor",)),
     GROUP_MASQUE: (_MAIN_ROW, ("masque_constructor", "delete")),
     GROUP_VLESS: (_MAIN_ROW, ("vless_constructor", "import_file", "import_clipboard", "rename", "delete")),
@@ -168,6 +169,7 @@ _ACTION_METHODS = {
     "generate_custom": "_on_generate_custom",
     "generate_custom_settings": "_on_generate_custom_settings",
     "awg_constructor": "_on_awg_constructor",
+    "generate_warp_settings": "_on_generate_warp_settings",
     "proton_constructor": "_on_proton_constructor",
     "vless_constructor": "_on_vless_constructor",
     "masque_constructor": "_on_masque_constructor",
@@ -3250,6 +3252,13 @@ class ProfilesWindow:
         except Exception as exc:
             self._report_error("Не удалось открыть настройки генератора", exc)
 
+    def _on_generate_warp_settings(self):
+        """Настройки массовой генерации WARP (профиль конфига)."""
+        try:
+            WarpBatchSettings(self)
+        except Exception as exc:
+            self._report_error("Не удалось открыть настройки генерации", exc)
+
     def _on_awg_constructor(self):
         """Окно-конструктор AWG 1.5/2.0/3.0/3.1 (как awgconfig.com)."""
         try:
@@ -5314,6 +5323,128 @@ class MasqueConstructorDialog:
             self.view.refresh_now()
             return
         self.set_status(result.get("reason") or "Не удалось", "fail")
+
+    def close(self):
+        if not self.alive():
+            return
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            return
+
+
+class WarpBatchSettings:
+    """Настройки массовой генерации WARP: профиль конфига legacy/awg2/awg3/awg31."""
+
+    PROFILE_LABELS = {"legacy": "AWG 1.5 (junk)", "awg2": "AWG 2.0",
+                      "awg3": "AWG 3.0", "awg31": "AWG 3.1"}
+
+    def __init__(self, view):
+        self.view = view
+        self.top = None
+        self.values = {"profile": "awg3"}
+        loader = getattr(view.ctx, "get_warp_batch_settings", None)
+        if callable(loader):
+            try:
+                self.values.update(loader() or {})
+            except Exception:
+                pass
+        self._build()
+        try:
+            self.top.deiconify()
+            self.top.lift()
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _build(self):
+        t = self.view.theme
+        top = tk.Toplevel(self.view.win)
+        top.withdraw()
+        self.top = top
+        top.title("Генерация WARP — настройки")
+        top.resizable(False, False)
+        top.configure(bg=t["bg"], bd=1, highlightthickness=1, highlightbackground=t["border"])
+        self.view._call_ctx_quiet("apply_window_icon", top)
+        try:
+            top.transient(self.view.win)
+        except tk.TclError:
+            pass
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<Escape>", lambda _e: self.close())
+
+        outer = tk.Frame(top, bg=t["bg"], padx=12, pady=10)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Профиль конфигурации", font=self.view.font_title,
+                 bg=t["bg"], fg=t["text"], anchor="w").pack(anchor="w")
+        tk.Label(outer, text="AWG 3.x добавляет случайные тайминги, ContentPaddingAddition "
+                             "и цепочки I2..I5 — современной AmneziaWG так лучше защищён трафик.",
+                 font=self.view.font_text, bg=t["bg"], fg=t["muted"], anchor="w",
+                 justify="left", wraplength=520).pack(fill="x", pady=(2, 6))
+        row = tk.Frame(outer, bg=t["bg"])
+        row.pack(fill="x")
+        self.pills = {}
+        for key, label in self.PROFILE_LABELS.items():
+            pill = self.view._make_pill(row, label, lambda k=key: self._choose(k), width=118)
+            pill.pack(side="left", padx=(0, 4))
+            self.pills[key] = pill
+        self.status = tk.Label(outer, text="", font=self.view.font_text, bg=t["bg"],
+                               fg=self.view._tone_color("muted"), anchor="w")
+        self.status.pack(fill="x", pady=(8, 0))
+        buttons = tk.Frame(outer, bg=t["bg"])
+        buttons.pack(fill="x", pady=(10, 0))
+        cancel = self.view._make_pill(buttons, "Отмена", self.close, width=80)
+        cancel.pack(side="right")
+        save = self.view._make_pill(buttons, "Сохранить", self._save, width=104)
+        save.set_selected(True)
+        save.pack(side="right", padx=(0, 6))
+
+        top.update_idletasks()
+        top.minsize(max(PROFILE_DIALOG_WIDTH, top.winfo_reqwidth()), top.winfo_reqheight())
+        try:
+            owner = self.view.win
+            x = owner.winfo_rootx() + max(0, (owner.winfo_width() - top.winfo_reqwidth()) // 2)
+            y = owner.winfo_rooty() + 70
+            top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except tk.TclError:
+            pass
+        apply_title_bar_theme(top, self.view.dark)
+        nova_tooltips.attach_tree(top)
+        self._refresh()
+
+    def alive(self):
+        try:
+            return bool(self.top is not None and self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_status(self, text, tone="muted"):
+        if self.alive():
+            self.status.configure(text=text, fg=self.view._tone_color(tone))
+
+    def _refresh(self):
+        for key, pill in self.pills.items():
+            pill.set_selected(self.values.get("profile") == key)
+
+    def _choose(self, key):
+        self.values["profile"] = key
+        self._refresh()
+
+    def _save(self):
+        saver = getattr(self.view.ctx, "save_warp_batch_settings", None)
+        if callable(saver):
+            try:
+                saver(dict(self.values))
+            except Exception as exc:
+                self.set_status(f"Не сохранено: {type(exc).__name__}", "fail")
+                return
+        self.view._notice("Настройки генерации WARP сохранены", "ok")
+        self.close()
 
     def close(self):
         if not self.alive():

@@ -924,7 +924,8 @@ def _profile_entry(endpoint: dict, prior) -> dict:
     }
 
 
-def generate(base_dir, nova_go_path, *, log, force=False, api_proxy=None, progress=None, target=50) -> dict:
+def generate(base_dir, nova_go_path, *, log, force=False, api_proxy=None, progress=None,
+             target=50, profile=None) -> dict:
     """Issue up to `target` own-WARP profiles into `profiles/AWG Cloudflare/`.
 
     Reuses `warp_identity.json` unless `force` or it is unusable (malformed keys, a private key
@@ -975,6 +976,16 @@ def generate(base_dir, nova_go_path, *, log, force=False, api_proxy=None, progre
     # (a user-initiated cancel) is not a fault and must NOT arm the 1-hour cooldown, and an
     # unexpected bug should surface. Operational failures — registration, failed or empty scan,
     # write fault — are each handled inline with record_failure() and an early return.
+    if str(profile or "").strip():
+        chosen_profile = str(profile).strip().lower()
+    else:
+        try:
+            import nova_warp_batch_settings as batch_settings
+            chosen_profile = batch_settings.load(base_dir).get("profile", "awg3")
+        except Exception:
+            chosen_profile = "awg3"
+    summary["profile"] = chosen_profile
+
     _progress(progress, "WARP: готовлю личность", 0, target)
     identity = {}
     if not force:
@@ -1038,7 +1049,9 @@ def generate(base_dir, nova_go_path, *, log, force=False, api_proxy=None, progre
         i1 = nova_quic_initial.build_i1(sni) if sni else ""
         if i1:
             with_own_i1 += 1
-        planned.append((name, build_warp_conf(identity, endpoint["host"], endpoint["port"], junk, i1)))
+        planned.append((name, _generated_profile_text(
+            base_dir, identity, endpoint["host"], endpoint["port"], i1,
+            chosen_profile, junk)))
         _progress(progress, f"WARP: собираю профиль {index + 1}", index + 1, len(endpoints))
     # I19/I4: silence here is indistinguishable from success — say when no SNI made it in.
     if with_own_i1 == 0:
@@ -1319,6 +1332,36 @@ def load_identity(base_dir: str) -> dict:
     """Сохранённая WARP-личность без проверки пригодности: {} если её нет/битая."""
     identity, problem = _load_identity(base_dir)
     return identity or {}
+
+
+def _generated_profile_text(base_dir, identity, host, port, i1, profile, junk,
+                            dns="", mtu=1280, keepalive=25) -> str:
+    """Текст профиля в выбранном формате: legacy/awg2 или современный awg3/awg31."""
+    name = str(profile or "").strip().lower()
+    if name in ("awg3", "awg31"):
+        try:
+            import nova_awg3
+            rng = random.Random()
+            opts = nova_awg3.normalize_options({
+                "mode": name, "extra_cps": True,
+                "ipv6": bool(identity.get("ipv6")),
+            })
+            timings = {key: nova_awg3.random_timing(rng, key)
+                       for key in nova_awg3.TIMING_DEFAULTS}
+            timings["ContentPaddingAddition"] = str(rng.randint(10, 100))
+            return nova_awg3.build_config(
+                identity, host, int(port), mode=name,
+                client_ipv4=identity.get("ipv4", ""),
+                client_ipv6=identity.get("ipv6", "") if opts["ipv6"] else "",
+                dns_line=dns or "1.1.1.1, 1.0.0.1",
+                i1=i1, extra_cps=nova_awg3.generate_i2_i5(rng),
+                timings=timings,
+                disable_cookies="on" if name == "awg31" else None)
+        except Exception:
+            # Неподдерживаемый ключ — откат на проверенный legacy-формат.
+            pass
+    return build_warp_conf(identity, host, port, junk, i1, dns=dns, mtu=mtu,
+                           keepalive=keepalive)
 
 
 def discover_countries(base_dir, nova_go_path, *, log=print, limit: int = 20,

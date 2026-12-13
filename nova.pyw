@@ -33857,6 +33857,14 @@ function FindProxyForURLEx(url, host) {{
             def save_warp_custom_settings(self, settings):
                 return nova_warp_custom_settings.save(get_base_dir(), settings)
 
+            def get_warp_batch_settings(self):
+                import nova_warp_batch_settings as batch
+                return dict(batch.load(get_base_dir()))
+
+            def save_warp_batch_settings(self, data):
+                import nova_warp_batch_settings as batch
+                return dict(batch.save(get_base_dir(), data))
+
             # -- DNS: каталог, назначение по маршрутам, проверка резолверов ----------
 
             def save_dns_routes(self, data):
