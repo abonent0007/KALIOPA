@@ -111,3 +111,14 @@ static/sip/stun/dns/dtls/quic, цепочки I2..I5 (`<r>/<t>/<b>`) и пул
   в группу «Xray».
 - **MASQUE** → «Профили → MASQUE → **Конструктор…**»: имя профиля и устройства,
   регистрация через `nova-go masque register` в группу «MASQUE».
+
+## Массовая генерация WARP: AWG 3.x (1.44.2.53)
+
+«Профили → AWG Cloudflare → **Настройки…**» выбирает профиль конфигурации:
+`AWG 1.5 (junk)`, `AWG 2.0`, **`AWG 3.0`** (по умолчанию), `AWG 3.1`. Хранится в
+`temp/warp-batch-settings.json`.
+
+- AWG 3.0/3.1 добавляет случайные тайминги (Rekey/Reject/Keepalive/Handshake),
+  `ContentPaddingAddition` и цепочки I2..I5; профили проходят проверку
+  `wireproxy-awg` (`_probe_config`). Для 3.1 включается `DisableCookies`.
+- Неподдерживаемый ключ — откат на проверенный legacy-формат.
