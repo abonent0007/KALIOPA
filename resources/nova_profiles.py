@@ -447,9 +447,14 @@ def _atomic_write_bytes(path, data):
         raise
 
 
-def _atomic_write_json(path, payload):
-    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+def _atomic_write_json(path, payload, indent=2):
+    data = json.dumps(payload, ensure_ascii=False, indent=indent).encode("utf-8")
     _atomic_write_bytes(path, data)
+
+
+def write_json_atomic(path, payload, indent=2):
+    """Надёжная атомарная запись JSON (уникальный tmp + fsync + retry); ошибка — OSError."""
+    _atomic_write_json(path, payload, indent=indent)
 
 
 def _remove_quietly(path):

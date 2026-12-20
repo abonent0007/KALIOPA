@@ -1,4 +1,4 @@
-"""DoH-транспорт для DNS-AI: локальный резолвер поверх `nova-go dns doh`.
+r"""DoH-транспорт для DNS-AI: локальный резолвер поверх `nova-go dns doh`.
 
 Зачем отдельный модуль. У dns-ai.ru нет обычного UDP/53: сервис отвечает только
 по DoH (`https://dns.dns-ai.ru/dns-query`) и требует HTTP/2 — на HTTP/1.1

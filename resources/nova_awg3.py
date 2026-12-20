@@ -36,6 +36,7 @@ __all__ = [
     "dtls_payload",
     "dns_template",
     "generate_i2_i5",
+    "write_profiles",
     "WARP_ENDPOINT_PREFIXES_V4",
     "WARP_ENDPOINT_PREFIXES_V6",
 ]
@@ -44,6 +45,7 @@ import os
 import random
 import re
 import struct
+import threading
 import zlib
 
 # ── профили ────────────────────────────────────────────────────────────────────
@@ -269,6 +271,64 @@ def generate_cps(protocol: str, rng: random.Random, *, extra=None) -> tuple[str,
     return "", extra
 
 
+_WRITE_PROFILES_LOCK = threading.Lock()
+
+
+def _remove_file_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _publish_tmp(tmp, target):
+    """Опубликовать готовый файл, не перезаписывая существующий target."""
+    if os.name == "nt":
+        os.rename(tmp, target)
+    else:
+        os.link(tmp, target)
+        os.remove(tmp)
+
+
+def write_profiles(directory, texts, prefix="AWG3_"):
+    """Записать конфигурации в `directory` уникальными именами; при сбое удалить свои файлы."""
+    with _WRITE_PROFILES_LOCK:
+        os.makedirs(directory, exist_ok=True)
+        used = {name for name in os.listdir(directory) if name.lower().endswith(".conf")}
+        paths = []
+        try:
+            index = 0
+            for text in texts or ():
+                index += 1
+                while True:
+                    name = f"{prefix}{index:02d}.conf"
+                    if name in used:
+                        index += 1
+                        continue
+                    target = os.path.join(directory, name)
+                    tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    try:
+                        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                            handle.write(text)
+                        _publish_tmp(tmp, target)
+                    except FileExistsError:
+                        _remove_file_quietly(tmp)
+                        used.add(name)
+                        index += 1
+                        continue
+                    except BaseException:
+                        _remove_file_quietly(tmp)
+                        raise
+                    used.add(name)
+                    paths.append(target)
+                    break
+            return paths
+        except BaseException:
+            for path in paths:
+                _remove_file_quietly(path)
+            raise
+
+
 def build_many(identity: dict, endpoints, options, rng=None) -> list[str]:
     """Несколько конфигов по списку `(host, port)`; опции нормализуются."""
     opts = normalize_options(options)
@@ -286,8 +346,13 @@ def build_many(identity: dict, endpoints, options, rng=None) -> list[str]:
         extra.update(generate_i2_i5(rng))
     timings = {key: random_timing(rng, key) for key in TIMING_DEFAULTS}
     timings["ContentPaddingAddition"] = str(rng.randint(10, 100))
+    selected = [(host, port) for host, port in (endpoints or ())]
+    if selected and opts["count"] > len(selected):
+        selected = [selected[index % len(selected)] for index in range(opts["count"])]
+    elif len(selected) > opts["count"]:
+        selected = selected[:opts["count"]]
     out = []
-    for host, port in endpoints or ():
+    for host, port in selected:
         out.append(build_config(
             identity, str(host), int(port),
             mode=opts["mode"],

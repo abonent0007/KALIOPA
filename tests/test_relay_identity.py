@@ -7,6 +7,7 @@
 ключ реально принимает.
 """
 
+import ssl
 import sys
 import tempfile
 import unittest
@@ -72,6 +73,97 @@ class VersionSelectionTests(unittest.TestCase):
         self.assertEqual("1.44.2", versions[0])
         self.assertEqual("1.44.1", versions[1])
         self.assertEqual(len(versions), len(set(versions)))
+
+    def test_marker_is_ignored_after_key_rotation(self):
+        relay_id.write_marker(self.base, "1.42.0")
+        self.assertEqual("1.42.0", relay_id.current_version(self.base, environ={}))
+        (self.base / "profiles" / "opera_relay.key").write_text("new-key", encoding="utf-8")
+        self.assertEqual(relay_id.DEFAULT_VERSION, relay_id.current_version(self.base, environ={}))
+        self.assertNotIn("1.42.0", relay_id.candidate_versions(self.base))
+        relay_id.write_marker(self.base, "1.42.0")
+        self.assertEqual("1.42.0", relay_id.current_version(self.base, environ={}))
+
+    def test_plain_marker_stays_readable_for_backward_compatibility(self):
+        marker = self.base / "profiles" / "opera_relay.version"
+        marker.write_text("1.42.1\n", encoding="utf-8")
+        self.assertEqual("1.42.1", relay_id.read_marker(self.base))
+        self.assertEqual("1.42.1", relay_id.current_version(self.base, environ={}))
+
+    def test_read_password_env_override_and_new_file(self):
+        self.assertEqual("secret-key", relay_id.read_password(self.base, environ={}))
+        self.assertEqual("env-key", relay_id.read_password(
+            self.base, environ={"NOVA_OPERA_RELAY_PASSWORD": "env-key"}))
+        (self.base / "profiles" / "opera_relay.key").unlink()
+        self.assertEqual("", relay_id.read_password(self.base, environ={}))
+        (self.base / "profiles" / "opera_relay.key").write_text("fresh-key", encoding="utf-8")
+        self.assertEqual("fresh-key", relay_id.read_password(self.base, environ={}))
+
+
+class RefreshAsyncTests(unittest.TestCase):
+    def test_worker_logs_resolve_exception(self):
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(relay_id, "_refresh_thread", None), \
+             mock.patch.object(relay_id, "resolve", side_effect=RuntimeError("boom")):
+            thread = relay_id.refresh_async(
+                tmp, log=messages.append, delay=0, attempts=1, pause=0.1)
+            thread.join(timeout=2.0)
+        self.assertTrue(any("boom" in message for message in messages), messages)
+
+
+class ProbeSecurityTests(unittest.TestCase):
+    def test_probe_context_requires_certificate_verification(self):
+        context = relay_id._probe_ssl_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(ssl.CERT_REQUIRED, context.verify_mode)
+
+    def test_socks_failure_does_not_fall_back_to_direct(self):
+        proxy_sock = mock.Mock()
+        with mock.patch.object(relay_id.socket, "create_connection",
+                               return_value=proxy_sock) as connect, \
+             mock.patch.object(relay_id, "_socks_connect", side_effect=OSError("refused")):
+            with self.assertRaises(OSError):
+                relay_id._connect("relay.example", 8443, ("127.0.0.1", 1370), 2.0)
+        connect.assert_called_once_with(("127.0.0.1", 1370), timeout=2.0)
+        proxy_sock.close.assert_called_once()
+
+    def test_failed_tls_verification_sends_no_key(self):
+        raw = mock.Mock()
+        context = mock.Mock()
+        context.wrap_socket.side_effect = ssl.SSLCertVerificationError("bad cert")
+        with mock.patch.object(relay_id, "_connect", return_value=raw), \
+             mock.patch.object(relay_id, "_probe_ssl_context", return_value=context):
+            status = relay_id.probe_identity("1.44.1", "secret",
+                                             host="relay.example", port=8443)
+        self.assertEqual("error", status)
+        context.wrap_socket.assert_called_once_with(raw, server_hostname="relay.example")
+        raw.sendall.assert_not_called()
+        raw.close.assert_called_once()
+
+    def test_fragmented_http_head_is_read_to_completion(self):
+        class FakeTls:
+            def __init__(self):
+                self.chunks = [b"HTTP/1.1 407 Proxy", b" Authentication Required\r\n\r\n"]
+                self.recv_calls = 0
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def sendall(self, _data):
+                pass
+            def recv(self, _size):
+                self.recv_calls += 1
+                return self.chunks.pop(0) if self.chunks else b""
+
+        tls = FakeTls()
+        context = mock.Mock()
+        context.wrap_socket.return_value = tls
+        with mock.patch.object(relay_id, "_connect", return_value=mock.Mock()), \
+             mock.patch.object(relay_id, "_probe_ssl_context", return_value=context):
+            status = relay_id.probe_identity("1.44.1", "secret",
+                                             host="relay.example", port=8443)
+        self.assertEqual("auth", status)
+        self.assertEqual(2, tls.recv_calls)
 
 
 class ResolveTests(unittest.TestCase):

@@ -6234,6 +6234,8 @@ try:
             # One issuing pipeline at a time: a backfill and a manual re-issue never interleave steps.
             self._pipeline_lock = threading.Lock()
             self._masque_failed_at = 0.0
+            self._subs_pending = None
+            self._subs_pending_thread = None
 
         # -- state -------------------------------------------------------------------------
 
@@ -6581,6 +6583,33 @@ try:
                 if should_stop():
                     return None
 
+        def _schedule_pending_subscriptions(self, force=False, only_due=False):
+            with self._lock:
+                self._subs_pending = {"force": bool(force), "only_due": bool(only_due)}
+                event = self._done_events.get("subs")
+                if event is None:
+                    return
+                if self._subs_pending_thread is not None and self._subs_pending_thread.is_alive():
+                    return
+                thread = threading.Thread(
+                    target=self._drain_pending_subscriptions, args=(event,),
+                    daemon=True, name="NovaProfilesSubsPending")
+                self._subs_pending_thread = thread
+                thread.start()
+
+        def _drain_pending_subscriptions(self, done_event):
+            while not done_event.wait(0.5):
+                if is_closing:
+                    return
+            with self._lock:
+                pending = self._subs_pending
+                self._subs_pending = None
+                self._subs_pending_thread = None
+            if pending is None or is_closing:
+                return
+            self.refresh_subscriptions(force=pending.get("force", False), wait=False,
+                                       only_due=pending.get("only_due", False))
+
         def refresh_subscriptions(self, force=False, wait=False, only_due=False):
             """Download the registered subscriptions and apply them to profiles/.
 
@@ -6605,32 +6634,35 @@ try:
                         proxies.append("http://127.0.0.1:1371")
                 except Exception:
                     pass
-                updated = failed = 0
-                by_id = {r.get("id"): r for r in records}
-                for record in wanted:
-                    if is_closing:
-                        break
-                    self._set("subs", message=f"«{record.get('name') or record.get('id')}»…")
-                    try:
-                        outcome, fresh, _stats = nova_subscriptions.refresh(
-                            base, record, proxies=proxies, log=self.log_func)
-                    except Exception as e:
-                        failed += 1
-                        self.log_func(f"[Подписки] «{record.get('name') or record.get('id')}» упала: {type(e).__name__}")
-                        continue
-                    if fresh is not None:
-                        by_id[fresh.get("id")] = fresh
-                    if outcome == "updated":
-                        updated += 1
-                    elif outcome == "failed":
-                        failed += 1
+                updated = failed = save_failed = 0
                 try:
-                    # Merged, not written whole: a sweep runs for as long as the downloads take,
-                    # and saving the list it started with would undo an «Добавить» or «Удалить»
-                    # the owner did in the «Подписки» tab meanwhile.
-                    nova_subscriptions.merge_saved(base, list(by_id.values()))
-                except Exception as e:
-                    self.log_func(f"[Подписки] Реестр не сохранён: {type(e).__name__}")
+                    for record in wanted:
+                        if is_closing:
+                            break
+                        record_id = str(record.get("id") or "")
+                        self._set("subs", message=f"«{record.get('name') or record_id}»…",
+                                  current_id=record_id)
+                        try:
+                            outcome, fresh, _stats = nova_subscriptions.refresh(
+                                base, record, proxies=proxies, log=self.log_func)
+                        except Exception as e:
+                            failed += 1
+                            self.log_func(f"[Подписки] «{record.get('name') or record.get('id')}» упала: {type(e).__name__}")
+                            continue
+                        if fresh is not None:
+                            # Save per record: a long sweep must not lose ownership if it is closed
+                            # halfway through, and merge_saved keeps the owner's edits intact.
+                            try:
+                                nova_subscriptions.merge_saved(base, [fresh])
+                            except Exception as e:
+                                save_failed += 1
+                                self.log_func(f"[Подписки] Реестр не сохранён: {type(e).__name__}")
+                        if outcome == "updated":
+                            updated += 1
+                        elif outcome == "failed":
+                            failed += 1
+                finally:
+                    self._set("subs", current_id="")
                 if failed and not updated:
                     return False, f"не загрузились: {failed}"
                 parts = []
@@ -6638,9 +6670,14 @@ try:
                     parts.append(f"обновлено {updated}")
                 if failed:
                     parts.append(f"не загрузились {failed}")
+                if save_failed:
+                    parts.append(f"реестр не сохранён: {save_failed}")
                 return True, ", ".join(parts) or "без изменений"
 
-            return self._run("subs", _work, wait, "NovaProfilesSubs")
+            started = self._run("subs", _work, wait, "NovaProfilesSubs")
+            if not started and not wait:
+                self._schedule_pending_subscriptions(force=bool(force), only_due=bool(only_due))
+            return started
 
         def measure_latency(self, targets, done_cb=None, progress_cb=None):
             """Cheap reachability of many profiles at once, off the Tk thread.
@@ -8375,6 +8412,9 @@ try:
                 base = get_base_dir()
                 with contextlib.suppress(Exception):
                     nova_vpn_slots.remember_primary(base, primary_kind, profile_id, country)
+                if nova_relay_identity is not None:
+                    with contextlib.suppress(Exception):
+                        nova_relay_identity.refresh_async(base, safe_trace)
                 self._trigger_backfill(now)
             if secondary_up and not self._prev_secondary_up:
                 self._trigger_backfill(now)
@@ -10141,21 +10181,22 @@ function FindProxyForURLEx(url, host) {{
 
         @classmethod
         def _api_relay_password(cls):
-            if cls._api_relay_password_cache:
-                return cls._api_relay_password_cache[0]
-            secret = str(os.environ.get("NOVA_OPERA_RELAY_PASSWORD", "") or "").strip()
-            if not secret:
-                # New path first, legacy awg/ second. An empty new file must not hide a
-                # legacy key that migration could not move yet.
-                for key_path in nova_profiles.relay_key_candidates(get_base_dir()):
-                    try:
-                        with open(key_path, "r", encoding="utf-8") as handle:
-                            secret = handle.read().strip()
-                    except Exception:
-                        secret = ""
-                    if secret:
-                        break
-            cls._api_relay_password_cache.append(secret)
+            if nova_relay_identity is not None:
+                secret = nova_relay_identity.read_password(get_base_dir())
+            else:
+                secret = str(os.environ.get("NOVA_OPERA_RELAY_PASSWORD", "") or "").strip()
+                if not secret:
+                    # New path first, legacy awg/ second. An empty new file must not hide a
+                    # legacy key that migration could not move yet.
+                    for key_path in nova_profiles.relay_key_candidates(get_base_dir()):
+                        try:
+                            with open(key_path, "r", encoding="utf-8") as handle:
+                                secret = handle.read().strip()
+                        except Exception:
+                            secret = ""
+                        if secret:
+                            break
+            cls._api_relay_password_cache[:] = [secret] if secret else []
             return secret
 
         @classmethod
@@ -14727,16 +14768,14 @@ function FindProxyForURLEx(url, host) {{
         # (nova_vpn_slots). The Opera region stays in opera_region above, the Tor entry in the
         # top-level "tor" block and the reserve profile in "secondary_profile" below — each tenant's
         # payload beside the block, not inside it, which is how the first two already worked.
-        "secondary": {"mode": "auto"},
+        "secondary": {"mode": "opera"},
         # Which imported profile serves the reserve when the mode is "profile": a group name alone
         # means any profile of it, in the group's own order; a profile id pins one node.
         "secondary_profile": {"group": "", "profile": ""},
         "routes": {
             "browser": "auto",
-            # Auto, not WARP: the relay picks its own egress per connection now,
-            # and pinning Telegram to WARP means a degraded tunnel takes the
-            # client down with it instead of letting it move to Opera or direct.
-            "telegram": "auto",
+            # Telegram follows the routing policy: relay on 1372 -> warp-socks/1370.
+            "telegram": "warp",
             "whatsapp": "warp",
             "discord": "warp",
             "games": "auto",
@@ -14969,10 +15008,18 @@ function FindProxyForURLEx(url, host) {{
 
     def save_routing_settings(data):
         payload = normalize_routing_settings(data)
-        save_json_safe(ROUTING_SETTINGS_PATH, payload)
+        nova_profiles.write_json_atomic(ROUTING_SETTINGS_PATH, payload, indent=4)
         # Also write to the legacy root path for backward compatibility
-        # with older installations and external tools.
-        save_json_safe(LEGACY_ROUTING_SETTINGS_PATH, payload)
+        # with older installations and external tools. The primary path above is
+        # authoritative: a failure there must stop callers before side effects.
+        try:
+            nova_profiles.write_json_atomic(LEGACY_ROUTING_SETTINGS_PATH, payload, indent=4)
+        except OSError as exc:
+            try:
+                say = globals().get("log_print") or print
+                say(f"[Routing] Не удалось обновить legacy routing_settings.json: {exc}")
+            except Exception:
+                pass
         return payload
 
     GAME_DVR_REG_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR"
@@ -32473,7 +32520,13 @@ function FindProxyForURLEx(url, host) {{
                     font=self._hover_font if self._hover else self._base_font,
                 )
 
+        _routing_apply_lock = threading.RLock()
+
         def apply_routing_settings_live(payload):
+            with _routing_apply_lock:
+                return _apply_routing_settings_live(payload)
+
+        def _apply_routing_settings_live(payload):
             logger = globals().get("log_print", print)
             try:
                 previous = load_routing_settings()
@@ -32771,6 +32824,7 @@ function FindProxyForURLEx(url, host) {{
                 key: get_routing_group_mode(key, saved)
                 for key, _label in routing_group_rows
             }
+            changed_modes = set()
             win = tk.Toplevel(root)
             win.withdraw()
             routing_settings_window_ref["win"] = win
@@ -32814,16 +32868,28 @@ function FindProxyForURLEx(url, host) {{
                 initial_primary = nova_vpn_slots.PRIMARY_AUTO
             primary_state = {"value": initial_primary, "initial": initial_primary}
             primary_pills = {}
-            secondary_state = {"value": nova_vpn_slots.secondary_pill_key(get_secondary_vpn_choice(saved))}
+            secondary_state = {
+                "value": nova_vpn_slots.secondary_pill_key(get_secondary_vpn_choice(saved)),
+                "dirty": False,
+            }
             secondary_pills = {}
             autostart_state = {"enabled": bool(get_startup_status_cached()), "dirty": False}
             autostart_pills = {}
             saved_system_settings = saved.get("system") or {}
-            game_overlay_state = {"enabled": bool(saved_system_settings.get("suppress_game_overlay", False))}
+            game_overlay_state = {
+                "enabled": bool(saved_system_settings.get("suppress_game_overlay", False)),
+                "dirty": False,
+            }
             game_overlay_pills = {}
-            ai_unlock_state = {"enabled": bool(saved_system_settings.get("ai_unlock", True))}
+            ai_unlock_state = {
+                "enabled": bool(saved_system_settings.get("ai_unlock", True)),
+                "dirty": False,
+            }
             ai_unlock_pills = {}
-            vpn_autoconnect_state = {"enabled": get_vpn_autoconnect_enabled(saved)}
+            vpn_autoconnect_state = {
+                "enabled": get_vpn_autoconnect_enabled(saved),
+                "dirty": False,
+            }
             vpn_autoconnect_pills = {}
 
             def _refresh_group_pills(group_key):
@@ -32833,6 +32899,7 @@ function FindProxyForURLEx(url, host) {{
 
             def _set_group_mode(group_key, mode_key):
                 current_modes[group_key] = _normalize_group_route_mode(group_key, mode_key, DEFAULT_ROUTING_SETTINGS["routes"].get(group_key, "auto"))
+                changed_modes.add(group_key)
                 _refresh_group_pills(group_key)
 
             for group_key, group_label in routing_group_rows:
@@ -32883,6 +32950,7 @@ function FindProxyForURLEx(url, host) {{
 
             def _set_secondary(pill_key):
                 secondary_state["value"] = pill_key
+                secondary_state["dirty"] = True
                 _refresh_secondary_pills()
 
             for row_label, row_items, row_pills, row_setter, row_pady in (
@@ -32974,6 +33042,7 @@ function FindProxyForURLEx(url, host) {{
 
             def _set_vpn_autoconnect_enabled(enabled):
                 vpn_autoconnect_state["enabled"] = bool(enabled)
+                vpn_autoconnect_state["dirty"] = True
                 _refresh_vpn_autoconnect_pills()
 
             vpn_autoconnect_row = tk.Frame(outer, bg=SETTINGS_THEME["bg"])
@@ -33008,6 +33077,7 @@ function FindProxyForURLEx(url, host) {{
 
             def _set_game_overlay_enabled(enabled):
                 game_overlay_state["enabled"] = bool(enabled)
+                game_overlay_state["dirty"] = True
                 _refresh_game_overlay_pills()
 
             game_overlay_row = tk.Frame(outer, bg=SETTINGS_THEME["bg"])
@@ -33042,6 +33112,7 @@ function FindProxyForURLEx(url, host) {{
 
             def _set_ai_unlock_enabled(enabled):
                 ai_unlock_state["enabled"] = bool(enabled)
+                ai_unlock_state["dirty"] = True
                 _refresh_ai_unlock_pills()
 
             ai_unlock_row = tk.Frame(outer, bg=SETTINGS_THEME["bg"])
@@ -33074,12 +33145,24 @@ function FindProxyForURLEx(url, host) {{
 
             def _save_and_apply():
                 latest_settings = load_routing_settings()
+                import nova_route_spec
                 system_settings = dict(latest_settings.get("system") or {})
-                system_settings["suppress_game_overlay"] = bool(game_overlay_state.get("enabled", False))
-                system_settings["ai_unlock"] = bool(ai_unlock_state.get("enabled", True))
-                system_settings["vpn_autoconnect"] = bool(vpn_autoconnect_state.get("enabled", True))
-                secondary_mode, secondary_region = nova_vpn_slots.secondary_choice_for_pill(
-                    secondary_state.get("value"), get_secondary_vpn_choice(latest_settings))
+                edited_system = {}
+                if game_overlay_state.get("dirty"):
+                    edited_system["suppress_game_overlay"] = bool(game_overlay_state.get("enabled", False))
+                if ai_unlock_state.get("dirty"):
+                    edited_system["ai_unlock"] = bool(ai_unlock_state.get("enabled", True))
+                if vpn_autoconnect_state.get("dirty"):
+                    edited_system["vpn_autoconnect"] = bool(vpn_autoconnect_state.get("enabled", True))
+                system_settings = nova_route_spec.merge_edited_fields(
+                    system_settings, edited_system, set(edited_system))
+                latest_secondary = get_secondary_vpn_choice(latest_settings)
+                if secondary_state.get("dirty"):
+                    secondary_mode, secondary_region = nova_vpn_slots.secondary_choice_for_pill(
+                        secondary_state.get("value"), latest_secondary)
+                else:
+                    secondary_mode = latest_secondary.get("mode", nova_vpn_slots.SECONDARY_AUTO)
+                    secondary_region = latest_secondary.get("opera_region", "EU")
                 secondary_profile_block = nova_vpn_slots.normalize_secondary_profile_block(
                     latest_settings.get(nova_vpn_slots.SECONDARY_PROFILE_KEY))
                 if secondary_mode == nova_vpn_slots.SECONDARY_PROFILE and not secondary_profile_block["group"]:
@@ -33088,12 +33171,14 @@ function FindProxyForURLEx(url, host) {{
                     # takes the first imported group that has profiles, so the pill does something
                     # instead of handing the slot an empty choice.
                     secondary_profile_block = {"group": _default_reserve_profile_group(), "profile": ""}
+                merged_routes = nova_route_spec.merge_edited_fields(
+                    latest_settings.get("routes") or {}, current_modes, changed_modes)
                 payload = {
                     "version": CURRENT_VERSION,
                     "opera_region": secondary_region,
                     "secondary": {"mode": secondary_mode},
                     nova_vpn_slots.SECONDARY_PROFILE_KEY: secondary_profile_block,
-                    "routes": {key: current_modes.get(key, DEFAULT_ROUTING_SETTINGS["routes"].get(key, "auto")) for key, _label in routing_group_rows},
+                    "routes": {key: merged_routes.get(key, DEFAULT_ROUTING_SETTINGS["routes"].get(key, "auto")) for key, _label in routing_group_rows},
                     "system": system_settings,
                 }
                 primary_kind = str(primary_state.get("value") or nova_vpn_slots.PRIMARY_AUTO)
@@ -33107,7 +33192,7 @@ function FindProxyForURLEx(url, host) {{
                     if key not in payload:
                         payload[key] = value
                 desired_autostart = bool(autostart_state.get("enabled", False))
-                desired_game_overlay = bool(game_overlay_state.get("enabled", False))
+                desired_game_overlay = bool(system_settings.get("suppress_game_overlay", False))
                 logger = globals().get("log_print", print)
 
                 def _apply_autostart_and_routing():
@@ -33118,6 +33203,7 @@ function FindProxyForURLEx(url, host) {{
                             logger(f"[Routing] Ошибка сохранения настроек: {e}")
                         except:
                             pass
+                        return
                     if primary_changed:
                         _apply_primary_vpn_choice(primary_kind, "", "настройки")
                     try:
@@ -33174,7 +33260,9 @@ function FindProxyForURLEx(url, host) {{
                 for key, _label in routing_group_rows:
                     current_modes[key] = get_routing_group_mode(key, latest)
                     _refresh_group_pills(key)
+                changed_modes.clear()
                 secondary_state["value"] = nova_vpn_slots.secondary_pill_key(get_secondary_vpn_choice(latest))
+                secondary_state["dirty"] = False
                 _refresh_secondary_pills()
                 try:
                     current_primary = nova_vpn_slots.primary_choice_from_selection(
@@ -33190,10 +33278,13 @@ function FindProxyForURLEx(url, host) {{
                 refresh_autostart_status_async(_sync_autostart_state)
                 system_settings = latest.get("system") or {}
                 game_overlay_state["enabled"] = bool(system_settings.get("suppress_game_overlay", False))
+                game_overlay_state["dirty"] = False
                 _refresh_game_overlay_pills()
                 ai_unlock_state["enabled"] = bool(system_settings.get("ai_unlock", True))
+                ai_unlock_state["dirty"] = False
                 _refresh_ai_unlock_pills()
                 vpn_autoconnect_state["enabled"] = bool(system_settings.get("vpn_autoconnect", True))
+                vpn_autoconnect_state["dirty"] = False
                 _refresh_vpn_autoconnect_pills()
 
             win._refresh_state = _refresh_popup_state
@@ -33900,23 +33991,31 @@ function FindProxyForURLEx(url, host) {{
                 threading.Thread(target=_worker, daemon=True,
                                  name="NovaCountries").start()
 
-            def generate_awg3(self, options, done_cb=None):
+            def generate_awg3(self, options, done_cb=None, cancel_event=None):
                 """Конструктор AWG 1.5/2.0/3.0/3.1: N конфигураций в Custom AWG."""
 
                 def _worker():
                     logger = globals().get("log_print", print)
-                    result = {"ok": False, "reason": "", "count": 0, "paths": []}
+                    result = {"ok": False, "reason": "", "count": 0, "paths": [], "cancelled": False}
                     try:
                         import nova_awg3
+
+                        def stopped():
+                            return bool(is_closing or (cancel_event is not None and cancel_event.is_set()))
 
                         base = get_base_dir()
                         go = os.path.join(get_bin_dir(), "nova-go.exe")
                         opts = nova_awg3.normalize_options(options)
+                        if stopped():
+                            raise nova_warp_generator.OperationCancelled()
                         identity = nova_warp_generator.load_identity(base)
                         if not identity:
                             identity, problem = nova_warp_generator._issue_identity(
-                                base, go, _api_proxies() or None, logger, time.time())
+                                base, go, _api_proxies() or None, logger, time.time(),
+                                should_stop=stopped)
                             if not identity:
+                                if stopped():
+                                    raise nova_warp_generator.OperationCancelled()
                                 raise RuntimeError(problem or "нет личности WARP — сначала создайте Custom WARP")
 
                         endpoints = []
@@ -33925,35 +34024,26 @@ function FindProxyForURLEx(url, host) {{
                         elif opts["endpoint_mode"] == "manual" and opts["endpoint_host"]:
                             endpoints = [(opts["endpoint_host"], int(opts["port"]))]
                         else:
+                            if stopped():
+                                raise nova_warp_generator.OperationCancelled()
                             want = max(1, int(opts["count"]))
                             verified, error = nova_warp_generator._collect_verified(
-                                go, identity, logger, None, want)
+                                go, identity, logger, None, want, should_stop=stopped)
+                            if stopped():
+                                raise nova_warp_generator.OperationCancelled()
                             pool = nova_warp_generator._durable_endpoints(
                                 nova_warp_generator.diversify(verified))
                             endpoints = [(item["host"], item["port"]) for item in pool[:want]]
+                        if stopped():
+                            raise nova_warp_generator.OperationCancelled()
                         if not endpoints:
                             raise RuntimeError("сканер не нашёл точек входа")
 
                         texts = nova_awg3.build_many(identity, endpoints, opts)
+                        if stopped():
+                            raise nova_warp_generator.OperationCancelled()
                         custom_dir = os.path.join(base, "profiles", nova_profiles.GROUP_CUSTOM)
-                        os.makedirs(custom_dir, exist_ok=True)
-                        used = {name for name in os.listdir(custom_dir)
-                                if name.lower().endswith(".conf")}
-                        paths = []
-                        index = 0
-                        for text in texts:
-                            index += 1
-                            name = f"AWG3_{index:02d}.conf"
-                            while name in used:
-                                index += 1
-                                name = f"AWG3_{index:02d}.conf"
-                            target = os.path.join(custom_dir, name)
-                            tmp = target + ".tmp"
-                            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-                                handle.write(text)
-                            os.replace(tmp, target)
-                            used.add(name)
-                            paths.append(target)
+                        paths = nova_awg3.write_profiles(custom_dir, texts)
 
                         first = os.path.basename(paths[0])[:-len(".conf")]
                         profile_id = f"{nova_profiles.GROUP_CUSTOM}/{first}"
@@ -33971,6 +34061,8 @@ function FindProxyForURLEx(url, host) {{
                             except Exception:
                                 pass
                         result.update({"ok": True, "count": len(paths), "paths": paths})
+                    except nova_warp_generator.OperationCancelled:
+                        result.update({"cancelled": True, "reason": "Генерация отменена"})
                     except Exception as exc:
                         result["reason"] = f"{type(exc).__name__}: {exc}"
                     if callable(done_cb):

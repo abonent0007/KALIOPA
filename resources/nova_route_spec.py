@@ -193,6 +193,16 @@ def _secondary_mode(settings):
     return str(secondary.get("mode") or "").strip().lower()
 
 
+def merge_edited_fields(latest, current, dirty):
+    """Наложить только изменённые владельцем поля на актуальное сохранённое состояние."""
+    result = dict(latest) if isinstance(latest, dict) else {}
+    if isinstance(current, dict) and dirty:
+        for key in dirty:
+            if key in current:
+                result[key] = current[key]
+    return result
+
+
 def settings_issues(settings):
     """Сверить живые настройки с устойчивой частью схемы.
 

@@ -687,6 +687,17 @@ def _provider_parts(provider, now):
     return parts, limited
 
 
+def subscription_row_refreshing(record, job):
+    """Whether a subscription row is the one currently being refreshed."""
+    entry = job if isinstance(job, dict) else {}
+    if not entry.get("running"):
+        return False
+    current = str(entry.get("current_id") or "")
+    if current:
+        return str((record or {}).get("id") or "") == current
+    return bool((record or {}).get("enabled", True))
+
+
 def format_subscription_row(record, now=None, pad="   ", refreshing=False):
     """One row of the «Подписки» tab -> (text, tone).
 
@@ -2423,13 +2434,14 @@ class ProfilesWindow:
         records = list(self._snapshot.get("subs") or [])
         loaded = bool(self._snapshot.get("subs_loaded"))
         self._set_label(self.list_header, format_subs_header(records, loaded))
-        running = bool((self._snapshot.get("jobs") or {}).get("subs", {}).get("running"))
+        job = (self._snapshot.get("jobs") or {}).get("subs", {})
         now = time.time()
         rows = []
         for record in records:
             sub_id = str(record.get("id") or "")
-            text, tone = format_subscription_row(record, now=now, pad=self._marker_pad,
-                                                 refreshing=running and record.get("enabled", True))
+            text, tone = format_subscription_row(
+                record, now=now, pad=self._marker_pad,
+                refreshing=subscription_row_refreshing(record, job))
             rows.append((sub_id, text, tone))
         self._fill_listbox(TAB_SUBS, rows)
 
@@ -4518,15 +4530,20 @@ class AwgConstructorDialog:
                        ("quic", "QUIC")]
     ENDPOINT_LABELS = [("auto", "Авто (скан)"), ("hostname", "Hostname"),
                        ("manual", "Вручную")]
+    DEFAULT_VALUES = {"mode": "awg3", "endpoint_mode": "auto",
+                      "cps_protocol": "auto", "ipv6": True,
+                      "extra_cps": True, "disable_cookies": False}
 
     def __init__(self, view):
         self.view = view
         self.top = None
         self.entries = {}
         self.pills = {}
-        self.values = {"mode": "awg3", "endpoint_mode": "auto",
-                       "cps_protocol": "auto"}
+        self.values = dict(self.DEFAULT_VALUES)
         self.protocol_var = None
+        self._generating = False
+        self._cancel_event = None
+        self._close_after_cancel = False
         self._build()
         try:
             self.top.deiconify()
@@ -4710,6 +4727,9 @@ class AwgConstructorDialog:
         return data
 
     def _on_generate(self):
+        if self._generating:
+            self.set_status("Генерация уже идёт — дождитесь завершения", "warn")
+            return
         data = self._collect()
         if data["endpoint_mode"] == "manual" and not data["endpoint_host"]:
             self.set_status("Укажите хост точки входа", "warn")
@@ -4719,27 +4739,52 @@ class AwgConstructorDialog:
             self.set_status("Конструктор недоступен в этой сборке", "fail")
             return
         results = self.view._results
+        cancel_event = threading.Event()
 
         def done(payload):
             results.put((lambda value, _err: self._on_done(value), payload, None))
 
-        if not self.view._call_ctx("generate_awg3", data, done,
-                                   error_prefix="Конструктор AWG не запустился"):
+        self._cancel_event = cancel_event
+        self._generating = True
+        self._close_after_cancel = False
+        try:
+            started = self.view._call_ctx("generate_awg3", data, done, cancel_event,
+                                          error_prefix="Конструктор AWG не запустился")
+        except Exception:
+            self._generating = False
+            self._cancel_event = None
+            raise
+        if not started:
+            self._generating = False
+            self._cancel_event = None
             return
         self.set_status("Генерируем…", "muted")
         self.view._ensure_drain()
 
     def _on_done(self, payload):
+        self._generating = False
+        self._cancel_event = None
+        close_after = self._close_after_cancel
+        self._close_after_cancel = False
         result = payload if isinstance(payload, dict) else {}
+        if result.get("cancelled"):
+            self.set_status(result.get("reason") or "Генерация отменена", "warn")
+            if close_after:
+                self._destroy()
+            return
         if result.get("ok"):
             count = int(result.get("count") or 0)
             self.set_status(f"Готово: {count} конфигураций в Custom AWG", "ok")
             self.view._notice(f"Конструктор AWG: создано {count}", "ok")
             self.view.refresh_now()
+            if close_after:
+                self._destroy()
             return
         self.set_status(result.get("reason") or "Не удалось сгенерировать", "fail")
+        if close_after:
+            self._destroy()
 
-    def close(self):
+    def _destroy(self):
         if not self.alive():
             return
         try:
@@ -4750,6 +4795,17 @@ class AwgConstructorDialog:
             self.top.destroy()
         except tk.TclError:
             return
+
+    def close(self):
+        if not self.alive():
+            return
+        if self._generating:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._close_after_cancel = True
+            self.set_status("Отменяем генерацию…", "warn")
+            return
+        self._destroy()
 
 
 class ProtonConstructorDialog:

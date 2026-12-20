@@ -71,6 +71,15 @@ def read_key(base_dir):
     return ""
 
 
+def read_password(base_dir, environ=None):
+    """Relay password: explicit env override first, then the key file."""
+    env = os.environ if environ is None else environ
+    override = str(env.get("NOVA_OPERA_RELAY_PASSWORD", "") or "").strip()
+    if override:
+        return override
+    return read_key(base_dir)
+
+
 def key_fingerprint(key):
     return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()[:16]
 
@@ -104,21 +113,59 @@ def _marker_path(base_dir):
     return os.path.join(str(base_dir or ""), "profiles", VERSION_FILENAME)
 
 
-def read_marker(base_dir):
+def _read_marker_record(base_dir):
     try:
         with open(_marker_path(base_dir), "r", encoding="utf-8") as handle:
-            return _valid_version(handle.read())
+            raw = handle.read().strip()
     except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        version = _valid_version(data.get("version"))
+        if not version:
+            return None
+        return {"version": version,
+                "key_sha256": str(data.get("key_sha256") or "").strip().lower()}
+    version = _valid_version(raw)
+    if not version:
+        return None
+    return {"version": version, "key_sha256": ""}
+
+
+def _marker_version_for_key(base_dir, fingerprint):
+    record = _read_marker_record(base_dir)
+    if not record:
         return ""
+    stored = str(record.get("key_sha256") or "")
+    if not stored or (fingerprint and stored == fingerprint):
+        return record["version"]
+    return ""
 
 
-def write_marker(base_dir, version):
+def read_marker(base_dir):
+    record = _read_marker_record(base_dir)
+    return record["version"] if record else ""
+
+
+def write_marker(base_dir, version, key=None):
+    version = _valid_version(version)
+    if not version:
+        return
     path = _marker_path(base_dir)
+    fingerprint = key_fingerprint(key if key is not None else read_key(base_dir))
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(str(version).strip() + "\n")
+            json.dump({"version": version, "key_sha256": fingerprint}, handle, ensure_ascii=False)
+            handle.write("\n")
         os.replace(tmp, path)
     except OSError:
         pass
@@ -137,7 +184,7 @@ def current_version(base_dir, environ=None):
         version = _valid_version(cached.get("version"))
         if version:
             return version
-    marker = read_marker(base_dir)
+    marker = _marker_version_for_key(base_dir, fingerprint)
     if marker:
         return marker
     return DEFAULT_VERSION
@@ -188,8 +235,7 @@ def candidate_versions(base_dir, upstream="", releases=None):
         versions.append(_valid_version(cached.get("version")))
     versions.append(_valid_version(upstream))
     versions.extend(releases or ())
-    marker = read_marker(base_dir)
-    versions.append(marker)
+    versions.append(_marker_version_for_key(base_dir, fingerprint))
     versions.extend(FALLBACK_VERSIONS)
     result = []
     for version in versions:
@@ -237,7 +283,26 @@ def _connect(host, port, proxy, timeout):
             return sock
         except Exception:
             sock.close()
+            raise
     return socket.create_connection((host, port), timeout=timeout)
+
+
+def _probe_ssl_context():
+    """TLS context for the relay probe: the server certificate must verify."""
+    return ssl.create_default_context()
+
+
+def _read_http_head(tls, limit=4096):
+    """Read an HTTP response head up to its blank line, bounded by `limit`."""
+    data = bytearray()
+    while len(data) < limit:
+        chunk = tls.recv(min(1024, limit - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b"\r\n\r\n" in data or b"\n\n" in data:
+            break
+    return bytes(data)
 
 
 def probe_identity(version, key, timeout=PROBE_TIMEOUT, proxy=("127.0.0.1", 1370),
@@ -250,11 +315,17 @@ def probe_identity(version, key, timeout=PROBE_TIMEOUT, proxy=("127.0.0.1", 1370
         sock = _connect(host, port, proxy, timeout)
     except OSError:
         return "unreachable"
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    context = _probe_ssl_context()
     try:
-        with context.wrap_socket(sock, server_hostname=host) as tls:
+        tls = context.wrap_socket(sock, server_hostname=host)
+    except (OSError, ssl.SSLError):
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return "error"
+    try:
+        with tls:
             token = base64.b64encode(("%s:%s" % (login, key)).encode("utf-8")).decode("ascii")
             request = (
                 "CONNECT api2.sec-tunnel.com:443 HTTP/1.1\r\n"
@@ -263,7 +334,7 @@ def probe_identity(version, key, timeout=PROBE_TIMEOUT, proxy=("127.0.0.1", 1370
                 "Proxy-Connection: close\r\n\r\n" % token
             )
             tls.sendall(request.encode("ascii"))
-            head = tls.recv(256)
+            head = _read_http_head(tls)
     except (OSError, ssl.SSLError):
         return "error"
     match = re.match(rb"HTTP/\d(?:\.\d)?\s+(\d{3})", head.split(b"\r\n", 1)[0] + b" ")
@@ -296,7 +367,7 @@ def resolve(base_dir, log=None, prober=None, fetcher=None, timeout=PROBE_TIMEOUT
                 "checked_at": time.time(),
                 "verified": True,
             })
-            write_marker(base_dir, version)
+            write_marker(base_dir, version, key=key)
             say("[Relay] ключ принят для версии %s (upstream: %s)." % (version, upstream or "?"))
             return {"version": version, "verified": True, "reason": "ok", "upstream": upstream}
         if status == "unreachable":
@@ -316,10 +387,16 @@ def refresh_async(base_dir, log=None, delay=15.0, attempts=8, pause=30.0):
         if _refresh_thread is not None and _refresh_thread.is_alive():
             return _refresh_thread
         def worker():
+            say = log if callable(log) else (lambda _text: None)
             if delay > 0:
                 time.sleep(delay)
             for _ in range(max(1, int(attempts))):
-                result = resolve(base_dir, log)
+                try:
+                    result = resolve(base_dir, log)
+                except Exception as exc:
+                    say("[Relay] фоновая проверка не выполнена: %s: %s"
+                        % (type(exc).__name__, exc))
+                    return
                 if result.get("verified") or result.get("reason") in ("no-key", "error"):
                     return
                 time.sleep(max(5.0, float(pause)))

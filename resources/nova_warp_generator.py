@@ -628,9 +628,12 @@ def note_outcome(base_dir: str, name: str, ok: bool) -> dict:
         return state
 
 
-# --- nova-go bridge (the single seam tests replace) ---------------------------
+class OperationCancelled(Exception):
+    """A long-running nova-go call was stopped by its caller."""
+
+
 def _run_nova_go(args: list[str], stdin_text: str = "", timeout: float = REGISTER_TIMEOUT_SEC,
-                 env_extra: dict | None = None):
+                 env_extra: dict | None = None, should_stop=None):
     """Run `nova-go <args>`; return (returncode, stdout, stderr). The one place tests fake.
 
     `args[0]` is the nova-go executable path. Never places a secret on argv — the scan private
@@ -638,7 +641,8 @@ def _run_nova_go(args: list[str], stdin_text: str = "", timeout: float = REGISTE
     environment (a None value removes the variable); without it the environment is inherited
     unchanged. Windowless like every Nova helper. A timeout or a spawn failure is turned into a
     non-zero return and a russian, path-free stderr line rather than an exception, so the caller
-    has one failure path.
+    has one failure path. When `should_stop` is given, the child is polled and can be cancelled
+    via `OperationCancelled`; without it the original subprocess.run path is unchanged.
     """
     env = None
     if env_extra:
@@ -648,23 +652,76 @@ def _run_nova_go(args: list[str], stdin_text: str = "", timeout: float = REGISTE
                 env.pop(key, None)
             else:
                 env[key] = str(value)
+    if should_stop is None:
+        try:
+            completed = subprocess.run(
+                list(args),
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=_CREATE_NO_WINDOW,
+                env=env,
+            )
+            return completed.returncode, completed.stdout or "", completed.stderr or ""
+        except subprocess.TimeoutExpired:
+            return 124, "", f"nova-go не ответил за {timeout:g} с"
+        except OSError as exc:
+            return 127, "", f"не удалось запустить nova-go: {_os_error_text(exc)}"
+
+    if should_stop():
+        raise OperationCancelled("nova-go отменён")
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             list(args),
-            input=stdin_text,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             creationflags=_CREATE_NO_WINDOW,
             env=env,
         )
-        return completed.returncode, completed.stdout or "", completed.stderr or ""
-    except subprocess.TimeoutExpired:
-        return 124, "", f"nova-go не ответил за {timeout:g} с"
     except OSError as exc:
         return 127, "", f"не удалось запустить nova-go: {_os_error_text(exc)}"
+    try:
+        try:
+            if stdin_text:
+                proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while True:
+            if should_stop():
+                _kill_process(proc)
+                raise OperationCancelled("nova-go отменён")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process(proc)
+                return 124, "", f"nova-go не ответил за {timeout:g} с"
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                return proc.returncode, stdout or "", stderr or ""
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_process(proc)
+
+
+def _kill_process(proc):
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
 
 
 def _register_args(nova_go_path: str, public_key_b64: str, api_mode: str = "auto") -> list[str]:
@@ -710,7 +767,7 @@ def _stderr_detail(stderr: str) -> str:
     return _scrub_reason(_GO_LOG_PREFIX_RE.sub("", lines[-1]))
 
 
-def _register(nova_go_path: str, public_key_b64: str, api_proxy, log) -> dict:
+def _register(nova_go_path: str, public_key_b64: str, api_proxy, log, should_stop=None) -> dict:
     """Register the public key via nova-go. Raises RuntimeError with a russian reason on failure.
 
     `api_proxy` is one URL or a list of them (local Opera first, then the Nova relays, which carry
@@ -723,8 +780,11 @@ def _register(nova_go_path: str, public_key_b64: str, api_proxy, log) -> dict:
     attempts = [("auto", routes[0] if routes else None)] + [("proxy", route) for route in routes[1:]]
     last_error = None
     for index, (mode, route) in enumerate(attempts):
+        if should_stop is not None and should_stop():
+            raise OperationCancelled("nova-go отменён")
         try:
-            return _register_once(nova_go_path, public_key_b64, route, mode, log)
+            return _register_once(nova_go_path, public_key_b64, route, mode, log,
+                                  should_stop=should_stop)
         except RuntimeError as exc:
             last_error = exc
             if getattr(exc, "usage_error", False) or index == len(attempts) - 1:
@@ -733,7 +793,8 @@ def _register(nova_go_path: str, public_key_b64: str, api_proxy, log) -> dict:
     raise last_error
 
 
-def _register_once(nova_go_path: str, public_key_b64: str, api_proxy, api_mode, log) -> dict:
+def _register_once(nova_go_path: str, public_key_b64: str, api_proxy, api_mode, log,
+                   should_stop=None) -> dict:
     # The proxy never goes on argv (a relay URL carries its password). None removes an
     # inherited NOVA_API_PROXY so a stray value cannot silently reroute the registration.
     env_extra = {_API_PROXY_ENV: str(api_proxy) if api_proxy else None}
@@ -741,6 +802,7 @@ def _register_once(nova_go_path: str, public_key_b64: str, api_proxy, api_mode, 
         _register_args(nova_go_path, public_key_b64, api_mode),
         timeout=REGISTER_TIMEOUT_SEC + _SUBPROCESS_MARGIN_SEC,
         env_extra=env_extra,
+        should_stop=should_stop,
     )
     line = next((ln for ln in stdout.splitlines() if ln.strip()), "").strip()
     payload = {}
@@ -778,17 +840,21 @@ def _register_once(nova_go_path: str, public_key_b64: str, api_proxy, api_mode, 
     raise error
 
 
-def _scan(nova_go_path: str, private_key_b64: str, peer_public_key_b64: str, log):
+def _scan(nova_go_path: str, private_key_b64: str, peer_public_key_b64: str, log,
+          should_stop=None):
     """One scan pass via nova-go → (verified endpoints, error).
 
     `error` is None when nova-go exited 0 (zero hits included — exit 0 is Go's success), else
     `{"code": N, "detail": "<last stderr line>"}`: a killed, missing or argument-rejecting
     scanner is a failure, not an empty network.
     """
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
     code, stdout, stderr = _run_nova_go(
         _scan_args(nova_go_path, peer_public_key_b64),
         stdin_text=private_key_b64 + "\n",
         timeout=SCAN_TIMEOUT_SEC + _SUBPROCESS_MARGIN_SEC,
+        should_stop=should_stop,
     )
     if code != 0:
         detail = _stderr_detail(stderr)
@@ -802,7 +868,8 @@ def _scan_error_reason(error: dict) -> str:
     return f"сканер завершился с ошибкой (код {error.get('code')})" + (f": {detail}" if detail else "")
 
 
-def _collect_verified(nova_go_path: str, identity: dict, log, progress=None, target: int = TARGET_COUNT):
+def _collect_verified(nova_go_path: str, identity: dict, log, progress=None, target: int = TARGET_COUNT,
+                      should_stop=None):
     """Two-pass verified-endpoint collection → (endpoints, error of the last pass or None).
 
     The second pass runs only if the first exited cleanly with fewer than 24 hits. Union (not
@@ -811,17 +878,23 @@ def _collect_verified(nova_go_path: str, identity: dict, log, progress=None, tar
     be near-empty (and-warpgen §3.5). The progress callback fires before the second pass, so a
     cancel (or Nova shutting down) does not spawn another nova-go.
     """
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
     private_key, peer_key = identity["private_key"], identity["peer_public_key"]
-    first, error = _scan(nova_go_path, private_key, peer_key, log)
+    first, error = _scan(nova_go_path, private_key, peer_key, log, should_stop=should_stop)
     if error is not None:
         # A scanner that failed (killed at Nova exit, missing, rejecting its arguments) fails
         # again; a second pass would only start another nova-go that may outlive Nova.
         return first, error
     if len(first) >= ENOUGH_VERIFIED:
         return first, None
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
     log(f"{LOG_PREFIX} проверенных точек {len(first)} — меньше {ENOUGH_VERIFIED}, идём вторым проходом.")
     _progress(progress, "WARP: ищу точки входа, второй проход", 0, target)
-    second, error = _scan(nova_go_path, private_key, peer_key, log)
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
+    second, error = _scan(nova_go_path, private_key, peer_key, log, should_stop=should_stop)
     best: dict[tuple, dict] = {}
     for endpoint in first + second:
         key = (endpoint["host"], endpoint["port"])
@@ -864,15 +937,20 @@ def _load_identity(base_dir: str) -> tuple[dict, str]:
     return ({}, problem) if problem else (identity, "")
 
 
-def _issue_identity(base_dir: str, nova_go_path: str, api_proxy, log, now: float) -> tuple[dict, str]:
+def _issue_identity(base_dir: str, nova_go_path: str, api_proxy, log, now: float,
+                    should_stop=None) -> tuple[dict, str]:
     """Generate a key, register it and save the identity → (identity, "") or ({}, russian reason)."""
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
     private_b64, public_b64 = generate_keypair()
     try:
-        parsed = _register(nova_go_path, public_b64, api_proxy, log)
+        parsed = _register(nova_go_path, public_b64, api_proxy, log, should_stop=should_stop)
     except RuntimeError as exc:
         reason = str(exc)
         log(f"{LOG_PREFIX} регистрация не прошла — {reason}. Остаются встроенные семена.")
         return {}, f"регистрация не прошла: {reason}"
+    if should_stop is not None and should_stop():
+        raise OperationCancelled("nova-go отменён")
     identity = {
         "private_key": private_b64,
         "public_key": public_b64,

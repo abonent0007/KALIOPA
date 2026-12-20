@@ -395,12 +395,14 @@ def set_keep(base_dir, sub_id, keep):
 
 
 def merge_saved(base_dir, updates):
-    """Write back only the rows in `updates` (by id), keeping every row added meanwhile.
+    """Write back refresh-owned fields of the rows in `updates`, keeping owner edits.
 
     What a sweep must use instead of `save(base_dir, its_own_snapshot)`: a download loop runs for
     seconds to minutes, and saving the list it started with would undo an «Добавить»/«Удалить» the
     owner did in that window. Rows whose id is gone from the registry are dropped rather than
-    resurrected — the owner removed them on purpose.
+    resurrected — the owner removed them on purpose. Only the fields produced by a refresh are
+    copied from an update: the URL, name, kind, enabled flag, interval and quota belong to the
+    current registry row and are preserved even when the update was built from an older snapshot.
     """
     by_id = {}
     for record in updates or []:
@@ -409,7 +411,18 @@ def merge_saved(base_dir, updates):
             by_id[fresh["id"]] = fresh
     with _LOCK:
         current = load(base_dir)
-        merged = [by_id.get(record["id"], record) for record in current]
+        merged = []
+        for record in current:
+            fresh = by_id.get(record["id"])
+            if fresh is None:
+                merged.append(record)
+                continue
+            combined = dict(record)
+            for key in ("etag", "last_modified", "last_checked_at", "last_ok_at",
+                        "last_status", "fail_streak", "node_count", "provider",
+                        "last_stats", "identities"):
+                combined[key] = fresh.get(key, record.get(key))
+            merged.append(normalize_record(combined) or record)
         return save(base_dir, merged)
 
 
@@ -640,7 +653,7 @@ def plan_sync(existing, fresh_identities, previous_identities, keep, pinned=()):
 
     Returns `{"remove": [profile_id], "add": [identity], "keep": n}`.
     """
-    keep = max(1, int(keep))
+    keep = max(0, int(keep))
     pinned = {str(p) for p in (pinned or ())}
     fresh = []
     fresh_seen = set()
@@ -832,27 +845,17 @@ def _apply_vless(base_dir, record, nodes, say, title):
     # и будет висеть 12 секунд на каждом подключении, пока карантин его не уберёт.
     plan["add"] = _probed_add_identities(plan["add"], by_identity, say, title)
 
-    removed = 0
-    for profile_id in plan["remove"]:
-        # delete_profile returns the path it removed and RAISES for anything it refuses: a bundled
-        # profile, a MASQUE file nova-go has locked, a file the OS will not let go. A subscription
-        # refresh must survive all three — one stubborn file is not a reason to abandon the other
-        # two hundred — so each removal is on its own.
-        try:
-            nova_profiles.delete_profile(base_dir, profile_id)
-        except (ValueError, OSError) as exc:
-            say(f"[Подписки] Профиль «{profile_id}» не удалён: {exc}")
-            continue
-        removed += 1
-
     candidates = []
+    candidate_meta = []
     for identity in plan["add"]:
         node = by_identity.get(identity)
         if node is None:
             continue
+        desired_name = nova_vless.safe_profile_name(node)
+        candidate_meta.append({"identity": identity, "name": desired_name})
         candidates.append({
             "kind": nova_profiles.KIND_VLESS,
-            "name": nova_vless.safe_profile_name(node),
+            "name": desired_name,
             "text": nova_profiles.vless_profile_payload(node).decode("utf-8"),
             "ok": True,
             "issues": [],
@@ -860,17 +863,58 @@ def _apply_vless(base_dir, record, nodes, say, title):
     results = nova_profiles.import_candidates(base_dir, candidates,
                                               source=nova_profiles.ORIGIN_SUBSCRIPTION,
                                               subscription=record["id"]) if candidates else []
-    added = sum(1 for r in results if r.get("status") == "imported")
+    imported = [
+        (meta, result) for meta, result in zip(candidate_meta, results)
+        if isinstance(result, dict) and result.get("status") == "imported"
+    ]
+    added_identities = [meta["identity"] for meta, _result in imported]
+    added = len(added_identities)
+    all_adds_imported = len(imported) == len(candidates)
 
-    # Ownership follows what is on disk, not what the answer held: a node the quota left out was
-    # never written, and claiming it would let the next refresh "remove" a file that never existed
-    # while letting the node itself be re-added for ever.
-    removed_ids = set(plan["remove"])
+    removed = 0
+    removed_ids = set()
+    if plan["remove"] and not all_adds_imported:
+        # Do not sacrifice working old profiles when the replacement import was incomplete:
+        # they stay owned/on disk and the next refresh retries.
+        say("[Подписки] «%s»: импорт новых узлов неполный (%d из %d) — старые профили не удаляю." %
+            (title, len(imported), len(candidates)))
+    else:
+        for profile_id in plan["remove"]:
+            # delete_profile returns the path it removed and RAISES for anything it refuses: a bundled
+            # profile, a MASQUE file nova-go has locked, a file the OS will not let go. A subscription
+            # refresh must survive all three — one stubborn file is not a reason to abandon the other
+            # two hundred — so each removal is on its own. Only a successful deletion gives up
+            # ownership: a refused file stays owned and is retried by the next refresh.
+            try:
+                nova_profiles.delete_profile(base_dir, profile_id)
+            except (ValueError, OSError) as exc:
+                say(f"[Подписки] Профиль «{profile_id}» не удалён: {exc}")
+                continue
+            removed += 1
+            removed_ids.add(profile_id)
+
+    # A replacement with the same display name as an obsolete profile was imported as "Name (2)"
+    # while the old file existed. Once the old file is gone, restore the clean name where possible.
+    for meta, result in imported:
+        desired = meta["name"]
+        current_name = str(result.get("name") or "")
+        profile_id = str(result.get("id") or "")
+        if not desired or not profile_id or current_name == desired:
+            continue
+        try:
+            result["id"] = nova_profiles.rename_profile(base_dir, profile_id, desired)
+        except (ValueError, OSError) as exc:
+            say("[Подписки] Не удалось вернуть имя «%s» профилю «%s»: %s"
+                % (desired, current_name, exc))
+
+    # Ownership follows what is on disk, not what the answer held: a node the quota left out,
+    # failed to import or was rejected stays unowned so the next refresh can retry it; a profile
+    # whose removal failed stays owned so the next refresh can retry the deletion.
     record["identities"] = sorted(
         {identity for pid, identity in existing_owned if pid not in removed_ids}
-        | {identity for identity in plan["add"] if identity in by_identity}
+        | set(added_identities)
     )[:MAX_NODES]
-    record["node_count"] = plan["keep"] + added
+    record["node_count"] = len(record["identities"])
     if len(nodes) > len(record["identities"]):
         say("[Подписки] «%s»: из %d узлов взято %d — предел этой подписки %d." %
             (title, len(nodes), len(record["identities"]), record["keep"]))

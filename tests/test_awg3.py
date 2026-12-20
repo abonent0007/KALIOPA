@@ -3,7 +3,9 @@
 import pathlib
 import random
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "resources"))
 
@@ -114,6 +116,87 @@ class CpsTests(unittest.TestCase):
         self.assertNotIn("188.114.96.0/22", awg.WARP_ENDPOINT_PREFIXES_V4)
 
 
+class WriteProfilesTests(unittest.TestCase):
+    def test_writes_unique_names_without_touching_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = pathlib.Path(tmp) / "AWG3_01.conf"
+            existing.write_text("old", encoding="utf-8")
+            paths = awg.write_profiles(tmp, ["one", "two"])
+            self.assertEqual([pathlib.Path(tmp) / "AWG3_02.conf",
+                              pathlib.Path(tmp) / "AWG3_03.conf"],
+                             [pathlib.Path(p) for p in paths])
+            self.assertEqual("old", existing.read_text(encoding="utf-8"))
+            self.assertEqual("one", pathlib.Path(paths[0]).read_text(encoding="utf-8"))
+            self.assertEqual([], list(pathlib.Path(tmp).glob("*.tmp")))
+
+    def test_failure_removes_only_files_created_by_the_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = pathlib.Path(tmp) / "AWG3_01.conf"
+            existing.write_text("old", encoding="utf-8")
+            real_publish = awg._publish_tmp
+            calls = {"count": 0}
+
+            def failing_publish(src, dst):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise OSError("replace failed")
+                return real_publish(src, dst)
+
+            with mock.patch.object(awg, "_publish_tmp", side_effect=failing_publish):
+                with self.assertRaises(OSError):
+                    awg.write_profiles(tmp, ["one", "two"])
+            self.assertEqual("old", existing.read_text(encoding="utf-8"))
+            self.assertFalse((pathlib.Path(tmp) / "AWG3_02.conf").exists())
+            self.assertFalse((pathlib.Path(tmp) / "AWG3_03.conf").exists())
+            self.assertEqual([], list(pathlib.Path(tmp).glob("*.tmp")))
+
+    def test_parallel_writes_choose_distinct_names(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            barrier = threading.Barrier(2)
+            errors = []
+            outputs = []
+
+            def worker(number):
+                try:
+                    barrier.wait()
+                    outputs.append(awg.write_profiles(tmp, [f"cfg-{number}-a", f"cfg-{number}-b"]))
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(index,)) for index in (1, 2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual([], errors)
+            self.assertEqual(4, len(list(pathlib.Path(tmp).glob("AWG3_*.conf"))))
+            all_paths = [path for paths in outputs for path in paths]
+            self.assertEqual(4, len(set(all_paths)))
+            self.assertEqual([], list(pathlib.Path(tmp).glob("*.tmp")))
+
+    def test_collision_during_publish_retries_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_publish = awg._publish_tmp
+            calls = {"count": 0}
+
+            def racing_publish(src, dst):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    pathlib.Path(dst).write_text("other", encoding="utf-8")
+                    raise FileExistsError(dst)
+                return real_publish(src, dst)
+
+            with mock.patch.object(awg, "_publish_tmp", side_effect=racing_publish):
+                paths = awg.write_profiles(tmp, ["mine"])
+            self.assertEqual(1, len(paths))
+            self.assertEqual("AWG3_02.conf", pathlib.Path(paths[0]).name)
+            self.assertEqual("other", (pathlib.Path(tmp) / "AWG3_01.conf").read_text(
+                encoding="utf-8"))
+            self.assertEqual("mine", pathlib.Path(paths[0]).read_text(encoding="utf-8"))
+            self.assertEqual([], list(pathlib.Path(tmp).glob("*.tmp")))
+
+
 class OptionsTests(unittest.TestCase):
     def test_defaults(self):
         opts = awg.normalize_options(None)
@@ -137,6 +220,19 @@ class OptionsTests(unittest.TestCase):
         texts = awg.build_many(IDENTITY, endpoints, {"count": 2, "extra_cps": False})
         self.assertEqual(2, len(texts))
         self.assertTrue(all("[Peer]" in text for text in texts))
+
+    def test_build_many_repeats_one_endpoint_to_requested_count(self):
+        endpoints = [("162.159.192.1", 2408)]
+        texts = awg.build_many(IDENTITY, endpoints,
+                               {"count": 5, "extra_cps": False, "endpoint_mode": "manual"})
+        self.assertEqual(5, len(texts))
+        self.assertTrue(all("Endpoint = 162.159.192.1:2408" in text for text in texts))
+
+    def test_build_many_never_exceeds_count(self):
+        endpoints = [("162.159.192.1", 2408), ("162.159.192.2", 2408),
+                     ("162.159.192.3", 2408)]
+        texts = awg.build_many(IDENTITY, endpoints, {"count": 2, "extra_cps": False})
+        self.assertEqual(2, len(texts))
 
 
 if __name__ == "__main__":

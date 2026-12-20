@@ -12,16 +12,17 @@ class IconTests(unittest.TestCase):
     def test_ico_has_windows_sizes(self):
         path = BASE / "icon.ico"
         self.assertTrue(path.is_file())
-        image = Image.open(path)
-        self.assertEqual("ICO", image.format)
-        sizes = set(image.info.get("sizes") or [])
-        for size in ((16, 16), (32, 32), (48, 48), (256, 256)):
-            self.assertIn(size, sizes)
+        with Image.open(path) as image:
+            self.assertEqual("ICO", image.format)
+            sizes = set(image.info.get("sizes") or [])
+            for size in ((16, 16), (32, 32), (48, 48), (256, 256)):
+                self.assertIn(size, sizes)
 
     def test_png_preview_exists(self):
         path = BASE / "docs" / "assets" / "kaliopa-icon.png"
         self.assertTrue(path.is_file())
-        self.assertEqual((256, 256), Image.open(path).size)
+        with Image.open(path) as image:
+            self.assertEqual((256, 256), image.size)
 
 
 if __name__ == "__main__":
